@@ -375,7 +375,11 @@
   }
 
   async function loadSessions() {
-    loading = true;
+    // Only show the loading placeholder for the initial load. Refreshes keep
+    // the calendar mounted so its scroll position is preserved.
+    const initialLoad = calendarContainer === null;
+    if (initialLoad) loading = true;
+    const previousScroll = calendarContainer ? calendarContainer.scrollTop : null;
     try {
       const allSessions = await api.getAllSessions();
       activeTimer = await api.getActiveTimer();
@@ -393,7 +397,11 @@
     } finally {
       loading = false;
       await tick();
-      applyPendingScroll();
+      if (pendingScroll !== null) {
+        applyPendingScroll();
+      } else if (previousScroll !== null && calendarContainer) {
+        calendarContainer.scrollTop = previousScroll;
+      }
     }
   }
 
