@@ -376,12 +376,13 @@
   }
 
   function toggleWeek(weekKey: string) {
-    if (expandedWeeks.has(weekKey)) {
-      expandedWeeks.delete(weekKey);
+    const next = new Set(expandedWeeks);
+    if (next.has(weekKey)) {
+      next.delete(weekKey);
     } else {
-      expandedWeeks.add(weekKey);
+      next.add(weekKey);
     }
-    expandedWeeks = expandedWeeks; // Trigger reactivity
+    expandedWeeks = next;
   }
 
   function formatHours(hours: number): string {
@@ -507,14 +508,15 @@
 
   function toggleSelection(id: string) {
     console.log('toggleSelection called for id:', id);
-    if (selectedIds.has(id)) {
-      selectedIds.delete(id);
-      console.log('Deselected, new size:', selectedIds.size);
+    const next = new Set(selectedIds);
+    if (next.has(id)) {
+      next.delete(id);
+      console.log('Deselected, new size:', next.size);
     } else {
-      selectedIds.add(id);
-      console.log('Selected, new size:', selectedIds.size);
+      next.add(id);
+      console.log('Selected, new size:', next.size);
     }
-    selectedIds = selectedIds; // Trigger reactivity
+    selectedIds = next;
   }
 
   function formatDate(dateStr: string | null): string {
