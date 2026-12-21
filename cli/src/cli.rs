@@ -1,7 +1,7 @@
 use std::fmt::{self, Formatter};
 
+use chrono::{DateTime, Local};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-use worklog::operation;
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Debug)]
 pub(crate) enum LogLevel {
@@ -23,7 +23,7 @@ impl fmt::Display for LogLevel {
 }
 
 #[derive(Parser)]
-/// Jira worklog utility - add, delete, and list jira worklog entries
+/// Worklog utility - add, delete, and list worklog entries
 ///
 /// Dates should be specified in the ISO8601 format without a time zone. Local timezone is
 /// always assumed. I.e. `2023-06-01`.
@@ -56,12 +56,12 @@ pub(crate) enum Command {
     /// Subcommands for configuration
     Config(Config),
     /// Lists all time codes
-    Codes,
+    Codes(Codes),
     /// Start a timer
     Start(Start),
     /// Stops current timer
     Stop(Stop),
-    /// Synchronize the local data store with remote Jira work logs
+    /// Refresh worklogs from Jira and upload local drafts
     Sync(Synchronisation),
 }
 
@@ -71,16 +71,19 @@ pub(crate) struct Add {
     /// If more than a single entry separate with spaces and three letter abbreviations of
     /// weekday name:
     ///     --durations Mon:1,5h Tue:1d Wed:3,5h Fri:1d
-    #[arg(short, long, num_args(1..))]
-    pub durations: Vec<String>,
+    #[arg(short, long, num_args(1..), value_parser = crate::date_utils::DurationParser)]
+    pub durations: Vec<crate::date_utils::DurationEntry>,
     /// Jira issues to register work on
     #[arg(short, long, required = true)]
     pub issue: String,
     /// work started
-    #[arg(name = "started", short, long, requires = "durations")]
-    pub started: Option<String>,
+    #[arg(name = "started", short, long, requires = "durations", value_parser = crate::date_utils::DateTimeParser)]
+    pub started: Option<DateTime<Local>>,
     #[arg(name = "comment", short, long)]
     pub comment: Option<String>,
+    /// Add locally without syncing to Jira (for offline use or testing)
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Args)]
@@ -89,15 +92,9 @@ pub(crate) struct Del {
     pub issue_id: String,
     #[arg(short = 'w', long, required = true)]
     pub worklog_id: String,
-}
-
-impl From<Del> for operation::del::Del {
-    fn from(val: Del) -> Self {
-        operation::del::Del {
-            issue_id: val.issue_id,
-            worklog_id: val.worklog_id,
-        }
-    }
+    /// Hide the entry locally instead of deleting it from Jira
+    #[arg(long)]
+    pub local_only: bool,
 }
 
 #[derive(Args)]
@@ -108,8 +105,8 @@ pub(crate) struct Status {
     #[arg(short, long, num_args(1..), required = false)]
     pub issues: Option<Vec<String>>,
     /// Retrieves all entries after the given date
-    #[arg(short, long)]
-    pub start_after: Option<String>,
+    #[arg(short, long, value_parser = crate::date_utils::DateTimeParser)]
+    pub start_after: Option<DateTime<Local>>,
     /// Reports on all registered Jira users, not just you
     #[arg(short, long)]
     pub all_users: bool,
@@ -150,42 +147,20 @@ pub(crate) struct UpdateConfiguration {
 }
 
 #[derive(Args)]
-pub(crate) struct Synchronisation {
-    #[arg(name = "started", short, long)]
-    /// The default is to sync for the current month, but you may specify an ISO8601 date from which
-    /// data should be synchronised
-    pub started: Option<String>,
-    #[arg(
-        name = "issues",
-        short,
-        long,
-        long_help = "Limit synchronisation to these issues",
-        group = "sync_targets"
-    )]
-    pub issues: Vec<String>,
-    /// Synchronise all work logs for all issues in the list of projects
-    #[arg(
-        name = "projects",
-        short,
-        long,
-        long_help = "Limit synchronisation to these projects",
-        group = "sync_targets"
-    )]
-    pub projects: Vec<String>,
-    /// Retrieves all registered Jira users, not just you
+#[clap(group(
+    ArgGroup::new("user_filter")
+        .args(["all_users", "all"])
+))]
+pub(crate) struct Codes {
+    /// Project(s) to filter by. If not specified, defaults to "TIME"
     #[arg(short, long)]
+    pub projects: Vec<String>,
+    /// Show issues where any user has logged time (not just you)
+    #[arg(long)]
     pub all_users: bool,
-}
-
-impl From<Synchronisation> for operation::sync::Sync {
-    fn from(value: Synchronisation) -> Self {
-        operation::sync::Sync {
-            started: value.started,
-            issues: value.issues,
-            projects: value.projects,
-            all_users: value.all_users,
-        }
-    }
+    /// Show ALL issues in the project(s), regardless of whether anyone has logged time
+    #[arg(short, long)]
+    pub all: bool,
 }
 
 #[derive(Args)]
@@ -197,16 +172,17 @@ pub(crate) struct Start {
     #[arg(
         short,
         long,
-        long_help = "Starting point if different from current time"
+        long_help = "Starting point if different from current time",
+        value_parser = crate::date_utils::DateTimeParser
     )]
     #[allow(clippy::struct_field_names)]
-    pub start: Option<String>,
+    pub start: Option<DateTime<Local>>,
 }
 
 #[derive(Args)]
 #[clap(group(
     ArgGroup::new("normal_stop")
-        .args(["stop_time", "comment"])
+        .args(["stopped_at", "comment"])
         .conflicts_with("discard")
         .multiple(true)
 ))]
@@ -215,9 +191,10 @@ pub(crate) struct Stop {
     #[arg(
         short,
         long,
-        long_help = "Stop timer at this time rather than current time"
+        long_help = "Stop timer at this time rather than current time",
+        value_parser = crate::date_utils::DateTimeParser
     )]
-    pub stopped_at: Option<String>,
+    pub stopped_at: Option<DateTime<Local>>,
     /// Comment to add to the work log entry, will overwrite the comment given on start
     #[arg(
         short,
@@ -227,4 +204,47 @@ pub(crate) struct Stop {
     pub comment: Option<String>,
     #[arg(short, long, long_help = "Discard the active work log entry")]
     pub discard: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct Synchronisation {
+    /// Sets the start of the refresh window (default: last 30 days; minimum 1 day; rounded up to
+    /// whole days)
+    #[arg(name = "started", short, long, value_parser = crate::date_utils::DateTimeParser)]
+    pub started: Option<DateTime<Local>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn sync_command_accepts_started_and_rejects_force_flags() {
+        let opts = Opts::try_parse_from(["timesheet", "sync", "--started", "2026-12-01"]).unwrap();
+        match opts.cmd {
+            Command::Sync(sync) => assert!(sync.started.is_some()),
+            _ => panic!("expected sync command"),
+        }
+        assert!(Opts::try_parse_from(["timesheet", "sync", "--force-local", "wl-1"]).is_err());
+        assert!(Opts::try_parse_from(["timesheet", "sync", "--force-remote", "wl-1"]).is_err());
+    }
+
+    #[test]
+    fn del_command_accepts_local_only_flag() {
+        let opts = Opts::try_parse_from([
+            "timesheet",
+            "del",
+            "-i",
+            "PROJ-1",
+            "-w",
+            "123",
+            "--local-only",
+        ])
+        .unwrap();
+        match opts.cmd {
+            Command::Del(del) => assert!(del.local_only),
+            _ => panic!("expected del command"),
+        }
+    }
 }

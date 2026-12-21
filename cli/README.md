@@ -11,7 +11,9 @@ All entries added to Jira will also be written to a local Sqlite database, which
 
 This database is also used for status reports.
 
-The local database may be synchronised with Jira using the `sync` sub command.
+Jira is the source of truth: the local database is a mirror of your Jira worklogs plus unsynced local drafts.
+Use the `sync` sub command to refresh mirrors from Jira and upload local drafts. Sync is additive and never
+deletes Jira worklogs.
 
 Disclaimer: Network latency and the response time of Jira is the main culprit of any delays
 
@@ -168,12 +170,17 @@ The local database file can be found here:
 
 NOTE! I have neither access to a Windows nor a Linux system, so the specified paths might not be correct.
 
+Databases from older versions (legacy schema v1) are migrated automatically to the current schema on
+startup, with a backup copy created next to the database first and no calls to Jira during migration.
+See the Sync model section in the [project README](../README.md#sync-model) for the mapping rules.
+
 ## Re-installing a new version
 
 The database (*Sqlite*) file, can be removed and re-created at any time.
 
 Simply remove the local database file and run the `sync` command again, see
-[Synchronising the local database with Jira](#synchronising-the-local-database-with-jira)
+[Synchronising the local database with Jira](#synchronising-the-local-database-with-jira).
+Any unsynced local drafts are lost if you delete the database file.
 
 ## Examples
 
@@ -200,7 +207,14 @@ timesheet add -i time-94 -d 1d
 # Add 1d of work last friday, 1d of work on last thursday, 4h of work
 # last Wednesday and 1,5h on last Tuesday
 timesheet add -i time-94 -d Fri:1d Thu:1d Wed:4h Tue:1,5h
+
+# Save a local draft without uploading to Jira (upload later with `timesheet sync`)
+timesheet add -i time-94 -d 1h --offline
 ````
+
+Entries are saved locally as drafts and uploaded to Jira unless `--offline` is given. If the upload fails,
+the entry stays in the local database as a draft and the error is reported; run `timesheet sync` later to
+upload it.
 
 Given this command:
 
@@ -243,44 +257,57 @@ We all make mistakes every now then. To remove an entry you need to specify the
 `issueId or key` and the `worklog id`:
 
 ````shell
-# Removes a work log entry for issue TIME-94 with worklog id of 216626
+# Deletes a work log entry from Jira and hides it locally for issue TIME-94 with worklog id 216626
 timesheet del -i time-94 -w 216626
+
+# Removes the entry from the local app only; Jira is not touched
+timesheet del -i time-94 -w 216626 --local-only
 ````
 
-The entry will also be removed from the local journal.
+Without `--local-only`, the worklog is deleted from Jira first and hidden locally. If Jira reports that the
+worklog is already gone, it is hidden locally with a warning; any other failure leaves the local entry
+unchanged and exits non-zero.
 
 ### Synchronising the local database with Jira
 
-To ensure that your local database reflects the current content in Jira, you may use the sub-command `sync`.
-All unique time codes found in the local database, will be synchronised with Jira by downloading the data from
-Jira and replacing the data in the local database.
+The `sync` sub-command runs two steps:
+
+1. **Refresh** your local mirrors from Jira. This is read-only with respect to Jira and never deletes or
+   overwrites Jira worklogs. Worklogs absent from a successful, in-window fetch are hidden locally (they can
+   be restored in the desktop app and reappear on a later refresh if still in Jira).
+2. **Upload local drafts** created by `add --offline`, a failed upload, or local-only mode. Uploading only
+   creates new Jira worklogs (`POST`). Drafts that appear to duplicate an existing Jira worklog are skipped
+   and reported as potential matches; active drafts or drafts without an issue key or valid duration are
+   skipped with a reason.
+
+Fetch and upload errors are written to stderr and the command exits non-zero. Sync never deletes Jira worklogs.
+`--started <date>` sets the start of the refresh window (default: last 30 days; minimum 1 day; rounded up to whole
+days so the requested start is never dropped).
 
 ````shell
-# Synchronise all time codes found in the local database going back 30 days
+# Refresh the last 30 days and upload local drafts
 timesheet sync
 
-# Synchronise the specified time codes going after the supplied start date
-timesheet sync -i time-155 -s 2024-10-01
-
-# Synchronise multiple time codes
-timesheet sync -i time-155 -i time-166
+# Set the start of the refresh window (rounded up to whole days; minimum 1 day)
+timesheet sync --started 2024-10-01
 ````
 
-The output looks something like this:
+Successful output looks something like this:
 
 ````shell
-Old journal not found so return
-Synchronising work logs for these issues:
-        time-155
-        time-166
-Synchronising 1 entries for time code time-155
-Synchronising 3 entries for time code time-166
+Refresh: 1 added, 2 updated, 0 hidden
+Push drafts: 1 uploaded, 0 skipped
 ````
+
+When there is nothing to do it prints `Everything is in sync`. Potential matches and skipped drafts are listed
+on stdout; errors are listed on stderr and cause a non-zero exit code.
 
 ### Using timers to log work
 
 As of version 0.12 you can start a timer, which will log elapsed time until you stop it.
-When you stop the timer, the elapsed time will be logged and uploaded to Jira automatically.
+When you stop the timer, the elapsed time will be logged as a draft and a create-only upload to Jira is
+attempted. If that upload fails, the timer stays as a local draft and a warning tells you to run
+`timesheet sync` later.
 
 #### Start a timer
 The following will start a timer for the issue EMG-2 with the comment "I am going to refactor some code"

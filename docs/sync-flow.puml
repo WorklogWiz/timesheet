@@ -1,0 +1,345 @@
+@startuml
+title Worklog Sync — Jira-canonical mirror/draft flow
+
+skinparam sequenceMessageAlign center
+skinparam maxMessageSize 220
+skinparam backgroundColor #FAFAFA
+skinparam participantBackgroundColor #E8F4FD
+skinparam noteBackgroundColor #FFF9C4
+
+actor User
+participant "SqliteStorage\n(storage.rs)" as Storage
+participant "SessionsView\n(Svelte)" as UI
+participant "CLI\n(timesheet)" as CLI
+participant "Tauri Commands\n(main.rs)" as Tauri
+participant "TimesheetIntegration\n(timesheet_integration.rs)" as Integration
+participant "SyncService\n(sync.rs)" as Sync
+participant "WorklogRepository\n(SQLite)" as Repo
+participant "IssueTrackerClient\n(Jira)" as Jira
+
+== Startup: schema initialization (no network) ==
+
+note over Storage
+  Schema v2: one `worklogs` table.
+  Draft: provider_worklog_id IS NULL (freely editable locally).
+  Mirror: provider_worklog_id IS NOT NULL (cache of a Jira worklog).
+  Local-only metadata: tags, hidden_at.
+  No tombstones, no conflict flags, no timestamp-based change detection.
+end note
+
+alt legacy v1 database
+  Storage -> Storage : create_backup()\n<db>.backup.YYYY-MM-DD_HH-MM-SS.db
+  Storage -> Storage : initialize_or_migrate() in one SQLite transaction\n(no Jira calls)
+  note right of Storage
+    Legacy v1 → v2 mapping:
+    - legacy `worklog` rows → mirrors
+      (provider ID from non-empty jira_worklog_id value,
+      otherwise numeric id; rows with neither are skipped and logged)
+    - active timers → active drafts
+    - completed unsynced timers → stopped drafts
+    - completed synced timers → skipped
+      (their Jira worklog already migrated as a mirror)
+    - issue + component + issue_component → issues.tags (JSON)
+    - user → users
+    - schema_version = 2
+    Any SQL failure rolls back the transaction.
+    Migration logs migrated/skipped counts.
+  end note
+else fresh database
+  Storage -> Storage : create_v2_schema()\n(schema_version = 2)
+end
+
+note over Storage
+  An explicit schema_version other than 2 is rejected with a
+  "delete this dev database" error. The backup is kept for recovery;
+  a migration failure error names the backup path.
+end note
+
+== Refresh: read-only pull of Jira mirrors ==
+
+User -> UI : Sync panel → Refresh from Jira
+UI -> Tauri : refresh_from_jira(days_back)
+Tauri -> Integration : refresh(days_back)
+Integration -> Sync : refresh(days_back)
+
+note over Sync
+  READ-ONLY with respect to Jira: never POST, PUT or DELETE.
+  Default window: 30 days. CLI `--started` sets the start of the window,
+  rounded up to whole days (minimum 1).
+  One shared in-process async mutex serializes refresh/push/edit/delete
+  and WorklogService upload/local-metadata writes.
+end note
+
+Sync -> Repo : find_keys_with_worklogs()
+Repo --> Sync : local issue keys
+Sync -> Jira : get_recently_worked_issues()
+Jira --> Sync : recently worked issues
+note right of Sync
+  Union = issues to refresh.
+  Discovery failure → recorded in fetch_errors.
+end note
+
+loop for each issue key
+  Sync -> Jira : get_worklogs_for_issue(issue_key, since)
+  alt fetch or conversion failure
+    Jira --> Sync : error
+    note right of Sync
+      Record in fetch_errors.
+      Mark issue failed: the removal rule
+      is never applied to this issue.
+    end note
+  else success
+    Jira --> Sync : current user's worklogs (full pagination until total)
+    note right of Sync
+      Short or empty page while total claims more
+      entries → fetch error, issue not authoritative.
+      Mark issue authoritative.
+    end note
+  end
+end
+
+Sync -> Repo : find_all_including_hidden()
+Repo --> Sync : local snapshot
+
+loop for each fetched remote worklog (keyed by provider_worklog_id)
+  Sync -> Repo : find_by_provider_id(provider_id)
+  alt absent locally
+    Sync -> Repo : add(mirror, hidden_at = NULL)
+    note right : result.added++
+  else hidden locally
+    Sync -> Sync : leave hidden (local state wins)
+  else visible locally
+    Sync -> Repo : update Jira fields only\n(issue, started, stopped, duration, comment, updated)\nkeep local id, tags, hidden_at, created_at
+    note right : result.updated++ only if changed
+  end
+end
+
+note over Sync
+  All-empty guard: if every successful issue returned zero
+  remote worklogs while in-window local mirrors exist,
+  record a fetch error and skip removal (token/account/
+  permission change). Never hide from an empty fetch.
+end note
+
+loop for each visible local mirror in snapshot
+  alt issue fetch failed, entry started_at < since,\nprovider worklog seen, or not the canonical duplicate row
+    Sync -> Sync : leave untouched
+    note right of Sync
+      Canonical duplicate row: visible before hidden,
+      then newest updated_at, then lowest id.
+      Extra duplicate rows are never deleted.
+    end note
+  else issue fetch succeeded and provider worklog absent
+    Sync -> Repo : hide(local_id) — set hidden_at
+    note right : result.hidden_remote_removed++\n(recoverable via "Restore locally")
+  end
+end
+
+Sync -> Sync : find_potential_matches(visible drafts,\nunmatched remote worklogs)\nsame issue, start ±15m, duration ±10m
+note right of Sync : reported only; refresh never uploads
+Sync --> Integration : RefreshResult\n{added, updated, hidden_remote_removed,\nfetch_errors, potential_matches}
+Integration --> Tauri : RefreshResult
+Tauri --> UI : RefreshResult
+UI -> Tauri : get_all_sessions()
+Tauri -> Repo : find_all() (hidden_at IS NULL)
+Repo --> UI : visible sessions
+
+== Push drafts: create-only upload ==
+
+User -> UI : Sync panel → Upload drafts
+UI -> Tauri : push_drafts(force_draft_ids)
+Tauri -> Integration : push_drafts(force_draft_ids)
+Integration -> Sync : push_drafts(force_draft_ids)
+
+note over Sync
+  CREATE-ONLY: sync_worklog POSTs new worklogs.
+  Never PUT or DELETE. Upload failure leaves the draft intact.
+end note
+
+Sync -> Repo : find_all() (visible)
+Repo --> Sync : sessions
+Sync -> Sync : classify visible drafts\nactive / missing issue key / invalid duration → skipped
+
+alt uploadable drafts exist
+  loop for each issue with uploadable drafts
+    Sync -> Jira : get_worklogs_for_issue(issue, earliest draft start - 1d)
+    alt fetch failure
+      Jira --> Sync : error
+      note right of Sync : fetch_errors++; drafts on that issue\nskipped as FetchFailed (never upload blindly)
+    end
+  end
+  Sync -> Sync : find_potential_matches(eligible drafts,\nunmatched remote worklogs)
+
+  loop for each eligible draft
+    alt potential match and local id not in force_draft_ids
+      Sync -> Sync : skip (PotentialMatch) and report match
+    else uploadable
+      Sync -> Jira : sync_worklog(draft) — POST
+      alt POST succeeded
+        Jira --> Sync : provider_worklog_id
+        Sync -> Repo : update(draft row → mirror:\nprovider_worklog_id, updated_at)
+        note right : result.uploaded++
+      else POST failed
+        Jira --> Sync : error
+        note right of Sync : draft unchanged;\nresult.upload_errors++
+      end
+    end
+  end
+end
+
+Sync --> Integration : PushResult\n{uploaded, skipped, potential_matches,\nupload_errors, fetch_errors}
+Integration --> Tauri : PushResult
+Tauri --> UI : PushResult
+UI -> Tauri : get_all_sessions()
+UI -> User : Show counts, skips, potential matches, errors
+
+== Link a draft to an existing Jira worklog ==
+
+UI -> User : Show potential matches (local draft vs Jira worklog)
+User -> UI : Click Link
+UI -> UI : Compare Jira fields; if they differ,\nrequire confirmation showing local vs remote
+UI -> Tauri : link_draft(local_id, provider_worklog_id)
+Tauri -> Integration : link_draft(...)
+Integration -> Sync : link_draft(...)
+Sync -> Repo : find_by_id(local_id)
+Repo --> Sync : draft
+Sync -> Jira : get_worklogs_for_issue(issue_key,\ndraft started_at - 1d)
+Jira --> Sync : worklogs
+Sync -> Repo : update draft in place → mirror:\nadopt Jira fields; keep local id, tags, hidden_at, created_at
+Sync --> Tauri : WorklogEntry
+Tauri --> UI : WorklogEntry
+note over Sync : no Jira write. Remote missing → EntryNotFound
+UI -> UI : runRefresh() and reload sessions
+
+== Edit a session (write-through for mirrors) ==
+
+User -> UI : Edit session / inline cell / tags
+alt tags only (local metadata)
+  UI -> Tauri : update_session_tags(id, tags)
+  Tauri -> Integration : update_tags() — local only, works offline
+else Jira fields (start, end, issue, comment)
+  UI -> Tauri : update_session(id, ...)
+  Tauri -> Integration : update_session(...)
+  Integration -> Repo : find_by_id(id)
+  note right of Integration
+    No-op with no Jira call when Jira fields are unchanged.
+    Draft updates re-read the row under the shared lock.
+  end note
+  alt draft
+    Integration -> Repo : update locally (no Jira call)
+  else mirror with changed fields
+    Integration -> Sync : edit_mirror(entry)
+    note over Sync
+      Validate first: stopped, positive duration, issue_key present.
+      Validation failure → no Jira call.
+      tags/created_at/hidden_at are taken from the stored row.
+    end note
+
+    alt issue key unchanged
+      Sync -> Jira : update_worklog(entry) — PUT in place
+      alt PUT succeeded
+        Jira --> Sync : ok
+        Sync -> Repo : update local mirror
+        Sync --> Integration : EditResult {entry, warnings: []}
+      else PUT failed
+        Jira --> Sync : error
+        note right of Sync : local row unchanged; error returned to UI
+      end
+    else issue key changed
+      Sync -> Jira : sync_worklog(entry) — POST on new issue first
+      Jira --> Sync : new provider_worklog_id
+      Sync -> Repo : update local mirror (new issue + provider ID)
+      Sync -> Jira : delete_worklog(old issue, old provider ID)
+      alt delete succeeded or typed RemoteNotFound
+        Jira --> Sync : ok
+      else delete failed
+        Jira --> Sync : error
+        note right of Sync : keep new worklog linked;\nreturn warning naming the orphaned old ID
+      end
+    end
+  end
+  Integration --> UI : warnings (e.g. orphaned old worklog)\nshown in SessionsView banner
+  UI -> UI : reload sessions; on failure show error,\nold values remain
+end
+
+== Delete a session (explicit scope) ==
+
+User -> UI : Delete selected
+UI -> User : "Remove from this app" (default)\nor "Delete from Jira" (explicit destructive confirmation)
+
+alt Remove from this app
+  UI -> Tauri : delete_session(id, "local")
+  Tauri -> Integration : delete_session(id, "local")
+  Integration -> Sync : hide(id)
+  Sync -> Repo : hide(id) — set hidden_at
+  note right of Sync : no Jira call; draft or mirror\nrecoverable via Show hidden → Restore
+else Delete from Jira
+  UI -> Tauri : delete_session(id, "jira")
+  Tauri -> Integration : delete_session(id, "jira")
+  Integration -> Sync : delete_mirror(id, Jira)
+  alt mirror
+    Sync -> Jira : delete_worklog(issue_key, provider_worklog_id)
+    alt DELETE succeeded
+      Jira --> Sync : ok
+      Sync -> Repo : hide(id)
+    else typed RemoteNotFound
+      Jira --> Sync : RemoteNotFound
+      Sync -> Repo : hide(id)
+      note right : already_gone = true;\nUI/CLI warns "already gone"
+    else other error
+      Jira --> Sync : error
+      note right of Sync : local row stays visible and unchanged;\nerror returned
+    end
+  else draft in a delete-from-Jira selection
+    note over Sync : UI routes drafts to local hide only
+  end
+end
+
+== Hidden sessions (local only) ==
+
+User -> UI : Show hidden → Restore locally
+UI -> Tauri : get_hidden_sessions() / restore_session(id)
+Tauri -> Integration : get_hidden_timers() / unhide_worklog(id)
+Integration -> Sync : unhide(id)
+Sync -> Repo : find_by_id_including_hidden(id);\nunhide(id) — clear hidden_at
+note right of Sync : no Jira call;\nnext refresh reconciles a restored mirror
+UI -> UI : reload hidden and visible sessions
+
+== Tray refresh and CLI ==
+
+User -> Tauri : Tray menu "Sync"
+Tauri -> Integration : refresh(Some(30))
+note over Tauri : Pull-only: never uploads drafts,\nnever deletes or updates Jira worklogs
+Tauri -> UI : emit sync-started → refresh-data
+
+User -> CLI : timesheet sync [--started DATE]
+CLI -> Sync : refresh(ceil((now - started)/1 day), min 1)
+CLI -> Sync : push_drafts(&[])
+note over CLI
+  stdout: refresh counts, skipped drafts, potential matches,
+  and "Everything is in sync" when clean and empty.
+  stderr: Fetch error / Upload error lines.
+  Exits non-zero when fetch or upload errors occurred.
+  Never deletes Jira worklogs.
+end note
+
+User -> CLI : timesheet del -i ISSUE -w WORKLOG_ID [--local-only]
+CLI -> Sync : delete_mirror(local_id, Jira)\n(or local hide with --local-only)
+note over CLI
+  Typed 404 → warning "already gone" and success;
+  other errors exit non-zero and leave the local row unchanged.
+end note
+
+== Draft creation ==
+
+User -> CLI : timesheet add [-offline] / start + stop
+note over CLI
+  add without --offline and timer stop save a draft, then
+  attempt a create-only POST under the shared service lock
+  (no duplicate POSTs with push_drafts). If the POST fails the
+  row stays a draft and the error is reported; it never looks
+  like a mirror. add --offline and local-only mode create drafts
+  without network.
+end note
+
+@enduml
