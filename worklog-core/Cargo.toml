@@ -20,6 +20,9 @@ async-trait = "0.1"
 # Logging (for services)
 log = { workspace = true }
 
+# Async single-flight mutex for SyncService
+tokio = { workspace = true, features = ["sync"] }
+
 # NO dependencies on:
 # - jira (Jira-specific, belongs in adapter)
 # - rusqlite (storage-specific, belongs in storage layer)
@@ -29,5 +32,5 @@ log = { workspace = true }
 [dev-dependencies]
 serde_json = { workspace = true }
 mockall = "0.13"
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 

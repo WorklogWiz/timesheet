@@ -227,7 +227,7 @@
     if (!currentEditingSession) return;
 
     try {
-      await api.updateSession(
+      const warnings = await api.updateSession(
         currentEditingSession.id,
         currentEditingSession.start_date,
         currentEditingSession.end_date,
@@ -242,6 +242,9 @@
       showIssueSelector = false;
       currentEditingSession = null;
       await loadSessions();
+      if (warnings.length > 0) {
+        alert(`Warning: ${warnings.join('\n')}`);
+      }
     } catch (e) {
       console.error('Failed to update issue key:', e);
       alert(`Error updating issue key: ${e}`);
@@ -265,7 +268,7 @@
         ? new Date(`${dateStr}T${editingEndTime}`).toISOString()
         : null;
 
-      await api.updateSession(
+      const warnings = await api.updateSession(
         sessionId,
         startDateTime,
         endDateTime,
@@ -279,6 +282,9 @@
 
       cancelEditing();
       await loadSessions();
+      if (warnings.length > 0) {
+        alert(`Warning: ${warnings.join('\n')}`);
+      }
     } catch (e) {
       console.error('Failed to update time:', e);
       alert(`Error updating time: ${e}`);
@@ -287,7 +293,7 @@
 
   async function saveComment(sessionId: string, session: TaskSession) {
     try {
-      await api.updateSession(
+      const warnings = await api.updateSession(
         sessionId,
         session.start_date,
         session.end_date,
@@ -301,6 +307,9 @@
 
       cancelEditing();
       await loadSessions();
+      if (warnings.length > 0) {
+        alert(`Warning: ${warnings.join('\n')}`);
+      }
     } catch (e) {
       console.error('Failed to update comment:', e);
       alert(`Error updating comment: ${e}`);

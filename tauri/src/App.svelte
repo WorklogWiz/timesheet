@@ -4,6 +4,7 @@
   import { writable } from "svelte/store";
   import { initTheme, theme } from "./lib/theme";
   import { initSleepMonitor } from "./lib/sleepMonitor";
+  import { emit } from "@tauri-apps/api/event";
   import type { Route } from "./lib/types";
 
   // Import views
@@ -32,14 +33,25 @@
       }
     }
 
+    // Refresh data when window gains focus (to pick up CLI changes)
+    function handleWindowFocus() {
+      console.log("Window focused - refreshing data");
+      emit("refresh-data", {});
+    }
+
     // Initial route
     handleRoute();
 
     // Listen for hash changes
     window.addEventListener("hashchange", handleRoute);
 
+    // Listen for window focus to refresh data when user switches back to app
+    // This picks up changes made by CLI or other external tools
+    window.addEventListener("focus", handleWindowFocus);
+
     return () => {
       window.removeEventListener("hashchange", handleRoute);
+      window.removeEventListener("focus", handleWindowFocus);
     };
   });
 </script>

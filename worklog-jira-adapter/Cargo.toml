@@ -20,6 +20,6 @@ chrono = { workspace = true }
 # Logging
 log = { workspace = true }
 
-
-
-
+[dev-dependencies]
+mockito = "1.7.0"
+tokio = { workspace = true, features = ["macros", "rt"] }

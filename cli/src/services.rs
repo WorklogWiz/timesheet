@@ -2,8 +2,7 @@
 use std::sync::Arc;
 use worklog_config::config;
 use worklog_core::{
-    IssueService, IssueTrackerClient, SyncService, UserService, WorklogError, WorklogService,
-    WorklogStorage,
+    IssueService, IssueTrackerClient, SyncService, WorklogError, WorklogService, WorklogStorage,
 };
 use worklog_jira_adapter::JiraAdapter;
 use worklog_sqlite_storage::SqliteStorage;
@@ -11,7 +10,6 @@ use worklog_sqlite_storage::SqliteStorage;
 pub(crate) struct Services {
     pub worklog: Arc<WorklogService>,
     pub issue: Arc<IssueService>,
-    pub user: Arc<UserService>,
     pub sync: Arc<SyncService>,
 }
 
@@ -30,14 +28,12 @@ impl Services {
 
         let worklog_repo = storage.worklog_repository();
         let issue_repo = storage.issue_repository();
-        let user_repo = storage.user_repository();
 
         let worklog = Arc::new(WorklogService::new(
             worklog_repo.clone(),
             issue_tracker.clone(),
         ));
         let issue = Arc::new(IssueService::new(issue_repo.clone(), issue_tracker.clone()));
-        let user = Arc::new(UserService::new(user_repo.clone(), issue_tracker.clone()));
         let sync = Arc::new(SyncService::new(
             worklog_repo,
             issue_repo,
@@ -47,7 +43,6 @@ impl Services {
         Ok(Self {
             worklog,
             issue,
-            user,
             sync,
         })
     }

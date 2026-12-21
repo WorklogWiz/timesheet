@@ -19,6 +19,7 @@ use std::sync::LazyLock;
 ///
 /// # Errors
 /// Returns a parse error if the input string doesn't match any expected format
+#[allow(dead_code)] // used by clap's TypedValueParser impl
 pub fn str_to_date_time(s: &str) -> ParseResult<DateTime<Local>> {
     static DATE_EXPR: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap());
@@ -176,6 +177,7 @@ impl TypedValueParser for DurationParser {
 /// let entry = parse_duration_entry("mon:4h").unwrap();
 /// assert_eq!(entry.seconds, 14400);
 /// ```
+#[allow(dead_code)] // used by clap's TypedValueParser impl
 pub fn parse_duration_entry(s: &str) -> Result<DurationEntry, String> {
     // Check if duration has weekday prefix (e.g., "mon:4h", "tue:3h")
     let (weekday, duration_part) = if let Some((day, dur)) = s.split_once(':') {
@@ -190,6 +192,7 @@ pub fn parse_duration_entry(s: &str) -> Result<DurationEntry, String> {
 }
 
 /// Parse a weekday string (like "mon", "monday", "tue")
+#[allow(dead_code)] // used by parse_duration_entry
 fn parse_weekday(day: &str) -> Result<Weekday, String> {
     match day.to_lowercase().as_str() {
         "mon" | "monday" => Ok(Weekday::Mon),
@@ -204,6 +207,7 @@ fn parse_weekday(day: &str) -> Result<Weekday, String> {
 }
 
 /// Parse a duration string (like "4h", "1.5h", "1h30m", "1d") into seconds
+#[allow(dead_code)] // used by parse_duration_entry
 fn parse_duration_to_seconds(duration: &str) -> Result<i64, String> {
     let duration = duration.trim().to_lowercase();
 

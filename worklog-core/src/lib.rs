@@ -3,7 +3,7 @@
 //! Pure domain logic for worklog time tracking.
 //!
 //! This crate contains:
-//! - **Domain types**: `WorklogEntry`, `Issue`, `User`, `IssueKey`
+//! - **Domain types**: `WorklogEntry`, `Issue`, `User`, `IssueKey`, sync result types
 //! - **Traits**: `IssueTrackerClient`, repository traits
 //! - **Business logic**: Validation, time calculations
 //! - **Errors**: Domain error types
@@ -22,7 +22,9 @@
 //! ### Unified `WorklogEntry`
 //!
 //! There is no separate "Timer" type. A worklog entry with `stopped_at = None`
-//! represents an active timer. When stopped, `stopped_at` is set.
+//! represents an active timer. When stopped, `stopped_at` is set. Entries without
+//! a `provider_worklog_id` are local drafts; entries with one are mirrors of Jira
+//! worklogs.
 //!
 //! ```rust
 //! use worklog_core::domain::WorklogEntry;
@@ -34,6 +36,7 @@
 //! );
 //!
 //! assert!(entry.is_active());  // It's a "timer"
+//! assert!(entry.is_draft());   // Never synced yet
 //!
 //! entry.stop(Local::now());
 //! assert!(!entry.is_active()); // Now it's a "completed worklog"
@@ -66,7 +69,8 @@ pub mod traits;
 
 // Re-export commonly used types
 pub use domain::{
-    Issue, IssueKey, RemoteWorklog, SyncConflict, SyncResult, SyncState, User, WorklogEntry,
+    DeleteResult, DeleteScope, DraftSkip, DraftSkipReason, EditResult, Issue, IssueKey,
+    PotentialMatch, PushResult, RefreshResult, RemoteWorklog, User, WorklogEntry,
 };
 pub use error::{WorklogError, WorklogResult};
 pub use services::{IssueService, SyncService, UserService, WorklogService};

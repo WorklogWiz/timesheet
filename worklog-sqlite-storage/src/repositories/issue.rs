@@ -221,7 +221,7 @@ impl worklog_core::IssueRepository for IssueRepository {
             let mut stmt = conn
                 .prepare(
                     "SELECT DISTINCT issue_key FROM worklogs
-                     WHERE issue_key IS NOT NULL
+                     WHERE issue_key IS NOT NULL AND hidden_at IS NULL
                      ORDER BY issue_key",
                 )
                 .map_err(Self::to_worklog_error)?;

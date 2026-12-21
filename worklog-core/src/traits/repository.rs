@@ -11,7 +11,8 @@ use mockall::automock;
 /// Repository for worklog entry operations
 ///
 /// This is a unified repository that handles both active timers and
-/// completed worklogs (they're the same type, just different state).
+/// completed worklogs (they're the same type, just different state), and both
+/// local drafts and mirrors of remote worklogs.
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait WorklogRepository: Send + Sync {
@@ -23,58 +24,56 @@ pub trait WorklogRepository: Send + Sync {
     /// Update an existing worklog entry
     async fn update(&self, entry: &WorklogEntry) -> WorklogResult<()>;
 
-    /// Find a worklog entry by ID
+    /// Find a visible (not hidden) worklog entry by ID
     async fn find_by_id(&self, id: &str) -> WorklogResult<Option<WorklogEntry>>;
+
+    /// Find a worklog entry by ID, including locally hidden entries
+    async fn find_by_id_including_hidden(&self, id: &str) -> WorklogResult<Option<WorklogEntry>>;
 
     /// Find the currently active worklog entry (timer)
     ///
-    /// Returns the entry where `stopped_at IS NULL`.
+    /// Returns the visible entry where `stopped_at IS NULL`.
     /// There should only be one active entry at a time.
     async fn find_active(&self) -> WorklogResult<Option<WorklogEntry>>;
 
-    /// Find all worklog entries
+    /// Find all visible worklog entries
     async fn find_all(&self) -> WorklogResult<Vec<WorklogEntry>>;
 
-    /// Find worklog entries that started after a specific date
+    /// Find all worklog entries including locally hidden ones
+    async fn find_all_including_hidden(&self) -> WorklogResult<Vec<WorklogEntry>>;
+
+    /// Find visible worklog entries that started after a specific date
     async fn find_after(&self, after: DateTime<Local>) -> WorklogResult<Vec<WorklogEntry>>;
 
-    /// Find worklog entries by issue key
+    /// Find visible worklog entries by issue key
     async fn find_by_issue(&self, issue_key: &str) -> WorklogResult<Vec<WorklogEntry>>;
 
-    /// Find worklog entries that need to be synced
+    /// Find visible drafts that are ready to upload
     ///
     /// Returns entries where:
+    /// - `provider_worklog_id IS NULL` (draft)
     /// - `stopped_at IS NOT NULL` (completed)
-    /// - `synced_to_provider = false`
     /// - `issue_key IS NOT NULL`
+    /// - `hidden_at IS NULL`
     async fn find_unsynced(&self) -> WorklogResult<Vec<WorklogEntry>>;
 
-    /// Delete a worklog entry
-    async fn delete(&self, id: &str) -> WorklogResult<()>;
-
-    /// Count total entries
-    async fn count(&self) -> WorklogResult<i64>;
-
-    /// Check if a provider worklog ID is tombstoned (deleted locally)
+    /// Find the canonical entry for a provider worklog ID (including hidden).
     ///
-    /// Returns true if the entry was deleted locally and shouldn't be re-added
-    /// from remote during sync.
-    async fn is_tombstoned(&self, provider_worklog_id: &str) -> WorklogResult<bool>;
-
-    /// Clean up expired tombstones
-    ///
-    /// Removes tombstones older than their `expires_at` timestamp.
-    /// Returns the number of tombstones removed.
-    async fn cleanup_tombstones(&self) -> WorklogResult<usize>;
-
-    /// Find entry by provider worklog ID (including soft-deleted)
-    ///
-    /// This is used during sync to find entries that might be soft-deleted
-    /// or need updating.
+    /// Deterministic ordering: visible before hidden, then newest `updated_at`,
+    /// then lowest `id`.
     async fn find_by_provider_id(
         &self,
         provider_worklog_id: &str,
     ) -> WorklogResult<Option<WorklogEntry>>;
+
+    /// Hide an entry locally (never propagated to remote)
+    async fn hide(&self, id: &str) -> WorklogResult<()>;
+
+    /// Restore a locally hidden entry
+    async fn unhide(&self, id: &str) -> WorklogResult<()>;
+
+    /// Hard-delete a local entry (for drafts)
+    async fn delete_local(&self, id: &str) -> WorklogResult<()>;
 }
 
 /// Repository for issue operations
@@ -96,7 +95,7 @@ pub trait IssueRepository: Send + Sync {
     /// Search issues by text (searches in key, summary, description, tags)
     async fn search(&self, query: &str) -> WorklogResult<Vec<Issue>>;
 
-    /// Get unique issue keys that have worklog entries
+    /// Get unique issue keys that have visible worklog entries
     async fn find_keys_with_worklogs(&self) -> WorklogResult<Vec<String>>;
 
     /// Delete an issue

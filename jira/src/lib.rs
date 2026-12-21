@@ -63,6 +63,7 @@ pub enum JiraError {
     ParseError(ParseError),
     UnexpectedStatus,
     UriTooLong(String),
+    InconsistentPagination(String),
     BuilderError(JiraBuilderError),
     WorklogDurationTooShort(i32),
 }
@@ -98,11 +99,14 @@ impl fmt::Display for JiraError {
                 ref code,
                 ref errors,
             } => writeln!(f, "Jira Client Error ({code}):\n{errors:#?}"),
-            Unauthorized => todo!(),
-            MethodNotAllowed => todo!(),
+            Unauthorized => write!(f, "Unauthorized (HTTP 401): check your credentials"),
+            MethodNotAllowed => write!(f, "Method Not Allowed (HTTP 405)"),
             NotFound(url) => writeln!(f, "Not found: '{url}'"),
-            UnexpectedStatus => todo!(),
+            UnexpectedStatus => write!(f, "Unexpected HTTP status code from Jira"),
             UriTooLong(uri) => write!(f, "URI too long: {uri} "),
+            InconsistentPagination(message) => {
+                write!(f, "Inconsistent worklog pagination: {message}")
+            }
             BuilderError(e) => write!(f, "JiraBuilderError: {e}"),
             WorklogDurationTooShort(d) => {
                 write!(f, "Worklog duration too short: {d} seconds")
@@ -317,6 +321,16 @@ impl Jira {
     {
         let data = serde_json::to_string::<S>(&body)?;
         self.request::<D>(Method::POST, endpoint, None, Some(data.into_bytes()))
+            .await
+    }
+
+    async fn put<D, S>(&self, endpoint: &str, body: S) -> Result<D>
+    where
+        D: DeserializeOwned,
+        S: Serialize,
+    {
+        let data = serde_json::to_string::<S>(&body)?;
+        self.request::<D>(Method::PUT, endpoint, None, Some(data.into_bytes()))
             .await
     }
 
@@ -659,27 +673,42 @@ impl Jira {
         started_after: NaiveDateTime,
     ) -> Result<Vec<Worklog>> {
         assert!(!issue_key.is_empty(), "Must specify an issue key");
-        let mut resource_name =
-            Self::compose_work_logs_url(issue_key.as_str(), 0, 5000, started_after);
+        let mut start_at = 0usize;
         let mut worklogs: Vec<Worklog> = Vec::<Worklog>::new();
 
         debug!("Retrieving work logs for {issue_key}");
-        // Loops through the result pages until last page received
+        // Fetch pages until the response `total` is fully covered. A short or
+        // empty page that claims more entries exist is an error, not a complete
+        // result, so callers never treat truncated data as authoritative.
         loop {
+            let resource_name =
+                Self::compose_work_logs_url(issue_key.as_str(), start_at, 5000, started_after);
             let mut worklog_page = self.get::<WorklogsPage>(&resource_name).await?;
-            let is_last_page = worklog_page.worklogs.len() < worklog_page.max_results;
-            if !is_last_page {
-                resource_name = Self::compose_work_logs_url(
-                    issue_key.as_str(),
-                    worklog_page.startAt + worklog_page.worklogs.len(),
-                    worklog_page.max_results,
-                    started_after,
-                );
-            }
+            let page_len = worklog_page.worklogs.len();
+            let next_start = worklog_page.startAt.saturating_add(page_len);
             worklogs.append(&mut worklog_page.worklogs);
-            if is_last_page {
+
+            if worklog_page.total <= next_start {
                 break;
             }
+            if page_len == 0 {
+                return Err(JiraError::InconsistentPagination(format!(
+                    "no entries at startAt {} for issue {} but total is {}",
+                    worklog_page.startAt,
+                    issue_key.as_str(),
+                    worklog_page.total
+                )));
+            }
+            if next_start <= start_at || page_len < worklog_page.max_results {
+                return Err(JiraError::InconsistentPagination(format!(
+                    "short page ({page_len} of {}) at startAt {} for issue {} but total is {}",
+                    worklog_page.max_results,
+                    worklog_page.startAt,
+                    issue_key.as_str(),
+                    worklog_page.total
+                )));
+            }
+            start_at = next_start;
         }
         Ok(worklogs)
     }
@@ -844,6 +873,46 @@ impl Jira {
 
         let url = format!("/issue/{issue_id}/worklog");
         self.post::<Worklog, Insert>(&url, worklog_entry).await
+    }
+
+    /// Updates an existing worklog on a specific issue in Jira in place.
+    ///
+    /// Sends a `PUT` request to `/issue/{issue_key}/worklog/{worklog_id}` with the
+    /// `started`, `timeSpentSeconds`, and `comment` fields. The `started` timestamp
+    /// is formatted the same way as [`Jira::insert_worklog`].
+    ///
+    /// # Parameters
+    /// - `issue_key`: The key of the Jira issue the worklog belongs to.
+    /// - `worklog_id`: The ID of the worklog to update.
+    /// - `started`: The starting date and time of the worklog.
+    /// - `time_spent_seconds`: The duration of the worklog in seconds.
+    /// - `comment`: A description or comment about the work performed.
+    ///
+    /// # Returns
+    /// - `Ok(Worklog)` containing the updated worklog entry.
+    ///
+    /// # Errors
+    /// This function may return:
+    /// - `JiraError::NotFound` if the issue or worklog does not exist.
+    /// - An error related to network communication if the server cannot be reached.
+    /// - Validation errors if the input data or formatting does not meet Jira's requirements.
+    pub async fn update_worklog(
+        &self,
+        issue_key: &str,
+        worklog_id: &str,
+        started: DateTime<Local>,
+        time_spent_seconds: i32,
+        comment: &str,
+    ) -> Result<Worklog> {
+        let start = started.format("%Y-%m-%dT%H:%M:%S.%3f%z");
+        let worklog_entry = Insert {
+            timeSpentSeconds: time_spent_seconds,
+            comment: comment.to_string(),
+            started: start.to_string(),
+        };
+
+        let url = format!("/issue/{issue_key}/worklog/{worklog_id}");
+        self.put::<Worklog, Insert>(&url, worklog_entry).await
     }
 
     /// Creates a new issue in Jira.
@@ -1090,6 +1159,89 @@ mod tests {
         Ok(())
     }
 
+    const WORKLOG_JSON: &str = r#"{
+        "id": "10001",
+        "author": {
+            "accountId": "user123",
+            "displayName": "Test User",
+            "emailAddress": "user@example.com"
+        },
+        "created": "2024-01-15T10:00:00.000+0000",
+        "updated": "2024-01-15T10:00:00.000+0000",
+        "started": "2024-01-15T09:00:00.000+0000",
+        "timeSpent": "1h 30m",
+        "timeSpentSeconds": 5400,
+        "issueId": "12345",
+        "comment": "Updated work"
+    }"#;
+
+    #[tokio::test]
+    async fn update_worklog_sends_put_request_with_body() -> Result<()> {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+        let started = Local.with_ymd_and_hms(2024, 1, 15, 9, 0, 0).unwrap();
+        let expected_started = started.format("%Y-%m-%dT%H:%M:%S.%3f%z").to_string();
+
+        let mock = server
+            .mock(
+                "PUT",
+                format!("/rest/api/{DEFAULT_API_VERSION}/issue/PROJ-1/worklog/10001").as_str(),
+            )
+            .match_body(mockito::Matcher::Json(serde_json::json!({
+                "timeSpentSeconds": 5400,
+                "comment": "Updated work",
+                "started": expected_started,
+            })))
+            .with_status(200)
+            .with_body(WORKLOG_JSON)
+            .create_async()
+            .await;
+
+        let client = Jira::new(
+            url,
+            Credentials::Basic("user@example.com".to_string(), "token".to_string()),
+        )?;
+
+        let worklog = client
+            .update_worklog("PROJ-1", "10001", started, 5400, "Updated work")
+            .await?;
+
+        mock.assert_async().await;
+        assert_eq!(worklog.id, "10001");
+        assert_eq!(worklog.timeSpentSeconds, 5400);
+        assert_eq!(worklog.comment.as_deref(), Some("Updated work"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_worklog_maps_404_to_not_found() -> Result<()> {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+        let started = Local.with_ymd_and_hms(2024, 1, 15, 9, 0, 0).unwrap();
+
+        let mock = server
+            .mock(
+                "PUT",
+                format!("/rest/api/{DEFAULT_API_VERSION}/issue/PROJ-1/worklog/99999").as_str(),
+            )
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let client = Jira::new(
+            url,
+            Credentials::Basic("user@example.com".to_string(), "token".to_string()),
+        )?;
+
+        let result = client
+            .update_worklog("PROJ-1", "99999", started, 5400, "Updated work")
+            .await;
+
+        mock.assert_async().await;
+        assert!(matches!(result, Err(JiraError::NotFound(_))));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn fetch_myself_unauth() -> Result<()> {
         let mut server = Server::new_async().await;
@@ -1126,6 +1278,117 @@ mod tests {
             panic!("Expected an error")
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_work_logs_for_issue_fetches_until_total_is_covered() -> Result<()> {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+        let first_page = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/rest/api/latest/issue/PROJ-1/worklog\?startAt=0&".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"startAt":0,"maxResults":2,"total":3,"worklogs":[{WORKLOG_JSON},{WORKLOG_JSON}]}}"#
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+        let second_page = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/rest/api/latest/issue/PROJ-1/worklog\?startAt=2&".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"startAt":2,"maxResults":2,"total":3,"worklogs":[{WORKLOG_JSON}]}}"#
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = Jira::new(
+            url,
+            Credentials::Basic("user@example.com".to_string(), "token".to_string()),
+        )?;
+        let worklogs = client
+            .get_work_logs_for_issue(&IssueKey::new("PROJ-1"), Local::now().naive_local())
+            .await?;
+
+        first_page.assert_async().await;
+        second_page.assert_async().await;
+        assert_eq!(worklogs.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_work_logs_for_issue_errors_on_short_page_when_total_claims_more() -> Result<()> {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+        let _page = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/rest/api/latest/issue/PROJ-2/worklog\?startAt=0&".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"startAt":0,"maxResults":5,"total":5,"worklogs":[{WORKLOG_JSON}]}}"#
+            ))
+            .create_async()
+            .await;
+
+        let client = Jira::new(
+            url,
+            Credentials::Basic("user@example.com".to_string(), "token".to_string()),
+        )?;
+        let result = client
+            .get_work_logs_for_issue(&IssueKey::new("PROJ-2"), Local::now().naive_local())
+            .await;
+
+        assert!(
+            matches!(result, Err(JiraError::InconsistentPagination(_))),
+            "expected InconsistentPagination, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_work_logs_for_issue_errors_on_empty_page_when_total_claims_more() -> Result<()> {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+        let _page = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex(
+                    r"^/rest/api/latest/issue/PROJ-3/worklog\?startAt=0&".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_body(r#"{"startAt":0,"maxResults":5,"total":2,"worklogs":[]}"#)
+            .create_async()
+            .await;
+
+        let client = Jira::new(
+            url,
+            Credentials::Basic("user@example.com".to_string(), "token".to_string()),
+        )?;
+        let result = client
+            .get_work_logs_for_issue(&IssueKey::new("PROJ-3"), Local::now().naive_local())
+            .await;
+
+        assert!(
+            matches!(result, Err(JiraError::InconsistentPagination(_))),
+            "expected InconsistentPagination, got {result:?}"
+        );
         Ok(())
     }
 }

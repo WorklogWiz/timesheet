@@ -13,7 +13,9 @@ pub(crate) struct Services {
     pub issue: Arc<IssueService>,
     #[allow(dead_code)]
     pub user: Arc<UserService>,
+    #[allow(dead_code)]
     pub sync: Arc<SyncService>,
+    pub issue_tracker: Arc<dyn IssueTrackerClient>,
 }
 
 impl Services {
@@ -51,6 +53,7 @@ impl Services {
             issue,
             user,
             sync,
+            issue_tracker,
         })
     }
 
@@ -96,6 +99,7 @@ impl Services {
             issue,
             user,
             sync,
+            issue_tracker,
         })
     }
 }

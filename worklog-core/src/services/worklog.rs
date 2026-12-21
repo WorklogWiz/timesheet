@@ -9,6 +9,7 @@
 //! This service operates on `WorklogEntry`, which unifies the concepts
 //! of "timer" (active worklog with `stopped_at = None`) and "worklog" (completed entry).
 
+use super::acquire_service_lock;
 use crate::domain::WorklogEntry;
 use crate::error::WorklogError;
 use crate::traits::{IssueTrackerClient, WorklogRepository};
@@ -66,6 +67,7 @@ impl WorklogService {
         started_at: DateTime<Local>,
         comment: Option<String>,
     ) -> Result<WorklogEntry, WorklogError> {
+        let _guard = acquire_service_lock().await;
         debug!(
             "Starting timer for issue: {:?}",
             issue_key.as_deref().unwrap_or("(local)")
@@ -117,6 +119,7 @@ impl WorklogService {
     ) -> Result<WorklogEntry, WorklogError> {
         const MIN_DURATION_SECONDS: i64 = 60;
 
+        let _guard = acquire_service_lock().await;
         debug!("Stopping active timer");
 
         let mut entry = self
@@ -129,8 +132,7 @@ impl WorklogService {
         let duration = stopped_at - entry.started_at;
 
         if duration.num_seconds() < MIN_DURATION_SECONDS {
-            #[allow(clippy::cast_possible_truncation)]
-            let duration_seconds = duration.num_seconds() as i32;
+            let duration_seconds = duration.num_seconds();
             return Err(WorklogError::ValidationError(format!(
                 "Timer duration too small: {duration_seconds}s. Must be at least 1 minute."
             )));
@@ -153,8 +155,9 @@ impl WorklogService {
             entry.duration()
         );
 
-        // Try to sync to issue tracker if entry can be synced
-        if entry.can_sync() {
+        // Best-effort upload for stopped drafts that have an issue key.
+        // On failure the entry stays a local draft.
+        if entry.is_draft() && entry.issue_key.is_some() {
             match self.issue_tracker.sync_worklog(&entry).await {
                 Ok(provider_id) => {
                     debug!(
@@ -163,26 +166,24 @@ impl WorklogService {
                         provider_id
                     );
 
-                    // Update entry with provider ID and sync status
+                    // Link the local row to the Jira worklog; keep local times/comment.
                     entry.provider_worklog_id = Some(provider_id);
-                    entry.synced_to_provider = true;
 
-                    // Save the updated sync status
                     if let Err(e) = self.repository.update(&entry).await {
-                        log::error!("Failed to update sync status for worklog: {e}");
+                        log::error!("Failed to update provider ID for worklog: {e}");
                     } else {
                         info!("Worklog synced to issue tracker successfully");
                     }
                 }
                 Err(e) => {
                     log::warn!(
-                        "Failed to sync worklog to issue tracker: {e}. Entry saved locally and can be synced later."
+                        "Failed to sync worklog to issue tracker: {e}. Entry saved locally as a draft and can be uploaded later."
                     );
-                    // Don't fail the operation - entry is saved locally
+                    // Don't fail the operation - entry is saved locally as a draft
                 }
             }
         } else {
-            debug!("Entry cannot be synced (no issue key or still active)");
+            debug!("Entry cannot be synced (no issue key or not a draft)");
         }
 
         Ok(entry)
@@ -207,6 +208,7 @@ impl WorklogService {
     ///
     /// Returns `WorklogError` if no active timer exists
     pub async fn discard_active_timer(&self) -> Result<WorklogEntry, WorklogError> {
+        let _guard = acquire_service_lock().await;
         let entry = self
             .repository
             .find_active()
@@ -218,7 +220,7 @@ impl WorklogService {
             .as_ref()
             .ok_or_else(|| WorklogError::ValidationError("Entry has no ID".to_string()))?;
 
-        self.repository.delete(id).await?;
+        self.repository.delete_local(id).await?;
 
         debug!("Discarded active timer: {id}");
         Ok(entry)
@@ -235,6 +237,7 @@ impl WorklogService {
         id: &str,
         comment: Option<String>,
     ) -> Result<(), WorklogError> {
+        let _guard = acquire_service_lock().await;
         let mut entry =
             self.repository.find_by_id(id).await?.ok_or_else(|| {
                 WorklogError::EntryNotFound(format!("Worklog entry {id} not found"))
@@ -258,6 +261,7 @@ impl WorklogService {
         id: &str,
         issue_key: Option<String>,
     ) -> Result<(), WorklogError> {
+        let _guard = acquire_service_lock().await;
         let mut entry =
             self.repository.find_by_id(id).await?.ok_or_else(|| {
                 WorklogError::EntryNotFound(format!("Worklog entry {id} not found"))
@@ -278,6 +282,7 @@ impl WorklogService {
     /// * `tag` - Tag to add or remove
     /// * `add` - If true, adds the tag; if false, removes it
     pub async fn update_tag(&self, id: &str, tag: &str, add: bool) -> Result<(), WorklogError> {
+        let _guard = acquire_service_lock().await;
         let mut entry =
             self.repository.find_by_id(id).await?.ok_or_else(|| {
                 WorklogError::EntryNotFound(format!("Worklog entry {id} not found"))
@@ -297,6 +302,11 @@ impl WorklogService {
     /// Finds all worklog entries (both active and completed)
     pub async fn find_all(&self) -> Result<Vec<WorklogEntry>, WorklogError> {
         self.repository.find_all().await
+    }
+
+    /// Finds all worklog entries including locally hidden ones
+    pub async fn find_all_including_hidden(&self) -> Result<Vec<WorklogEntry>, WorklogError> {
+        self.repository.find_all_including_hidden().await
     }
 
     /// Finds worklog entries after a specific date
@@ -349,14 +359,17 @@ impl WorklogService {
         Ok(Duration::seconds(total_seconds))
     }
 
-    /// Deletes a worklog entry by ID
+    /// Hides a worklog entry locally by ID
+    ///
+    /// Local hiding is never propagated to Jira.
     ///
     /// # Arguments
     ///
-    /// * `id` - ID of the worklog entry to delete
+    /// * `id` - ID of the worklog entry to hide
     pub async fn delete(&self, id: &str) -> Result<(), WorklogError> {
-        self.repository.delete(id).await?;
-        debug!("Deleted worklog: {id}");
+        let _guard = acquire_service_lock().await;
+        self.repository.hide(id).await?;
+        debug!("Hid worklog locally: {id}");
         Ok(())
     }
 
@@ -377,6 +390,41 @@ impl WorklogService {
         self.repository.find_by_id(id).await
     }
 
+    /// Find a worklog entry by its provider worklog ID (e.g., Jira worklog ID)
+    ///
+    /// # Arguments
+    ///
+    /// * `provider_worklog_id` - The provider's worklog ID
+    ///
+    /// # Returns
+    ///
+    /// `Some(WorklogEntry)` if found, `None` otherwise
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorklogError` if repository operations fail
+    pub async fn find_by_provider_id(
+        &self,
+        provider_worklog_id: &str,
+    ) -> Result<Option<WorklogEntry>, WorklogError> {
+        self.repository
+            .find_by_provider_id(provider_worklog_id)
+            .await
+    }
+
+    /// Update an existing worklog entry (alias for `update_entry`)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The worklog entry to update
+    ///
+    /// # Errors
+    ///
+    /// Returns `WorklogError` if repository operations fail
+    pub async fn update(&self, entry: &WorklogEntry) -> Result<(), WorklogError> {
+        self.update_entry(entry).await
+    }
+
     /// Update an existing worklog entry
     ///
     /// # Arguments
@@ -387,9 +435,37 @@ impl WorklogService {
     ///
     /// Returns `WorklogError` if repository operations fail
     pub async fn update_entry(&self, entry: &WorklogEntry) -> Result<(), WorklogError> {
+        let _guard = acquire_service_lock().await;
         self.repository.update(entry).await?;
         debug!("Updated worklog: {:?}", entry.id);
         Ok(())
+    }
+
+    /// Atomically modify a visible entry under the shared service lock.
+    ///
+    /// Reads the current row, applies `modify`, and writes it back only when
+    /// `modify` returns `Ok(true)`. Returns whether a write occurred. The
+    /// closure sees the freshest stored row, so local metadata edits cannot
+    /// race with a concurrent refresh or upload.
+    ///
+    /// # Errors
+    /// Returns `EntryNotFound` when no visible entry has the ID. Propagates
+    /// errors from `modify` and repository operations.
+    pub async fn modify_entry<F>(&self, id: &str, modify: F) -> Result<bool, WorklogError>
+    where
+        F: FnOnce(&mut WorklogEntry) -> Result<bool, WorklogError>,
+    {
+        let _guard = acquire_service_lock().await;
+        let mut entry =
+            self.repository.find_by_id(id).await?.ok_or_else(|| {
+                WorklogError::EntryNotFound(format!("Worklog entry {id} not found"))
+            })?;
+        if !modify(&mut entry)? {
+            return Ok(false);
+        }
+        self.repository.update(&entry).await?;
+        debug!("Updated worklog: {:?}", entry.id);
+        Ok(true)
     }
 
     /// Add a new worklog entry (for direct addition, not timer-based)
@@ -406,15 +482,17 @@ impl WorklogService {
     ///
     /// Returns `WorklogError` if repository operations fail
     pub async fn add_entry(&self, entry: &WorklogEntry) -> Result<String, WorklogError> {
+        let _guard = acquire_service_lock().await;
         let id = self.repository.add(entry).await?;
         debug!("Added worklog entry with id: {id}");
         Ok(id)
     }
 
-    /// Add a worklog entry and immediately sync it to the issue tracker
+    /// Add a worklog entry as a local draft and immediately attempt to upload it
     ///
-    /// This is useful for CLI operations where you want immediate feedback.
-    /// For batch operations or UI, consider using `add_entry()` + `SyncService`.
+    /// The draft is always saved locally first. If uploading to the issue tracker
+    /// fails, the error is returned and the draft remains in the local database
+    /// for later upload via the sync service.
     ///
     /// # Arguments
     ///
@@ -428,17 +506,16 @@ impl WorklogService {
     ///
     /// Returns `WorklogError` if local add or sync to provider fails
     pub async fn add_and_sync(&self, entry: &WorklogEntry) -> Result<WorklogEntry, WorklogError> {
-        // First sync to issue tracker
-        let provider_id = self.issue_tracker.sync_worklog(entry).await?;
-
-        // Then save locally with provider ID
+        let _guard = acquire_service_lock().await;
+        // Save the draft locally first
         let mut saved_entry = entry.clone();
-        saved_entry.provider_worklog_id = Some(provider_id.clone());
-        saved_entry.synced_to_provider = true;
-        saved_entry.last_synced_at = Some(chrono::Local::now());
-
         let local_id = self.repository.add(&saved_entry).await?;
         saved_entry.id = Some(local_id);
+
+        // Attempt to upload the draft; on failure the draft stays local.
+        let provider_id = self.issue_tracker.sync_worklog(&saved_entry).await?;
+        saved_entry.provider_worklog_id = Some(provider_id.clone());
+        self.repository.update(&saved_entry).await?;
 
         info!(
             "Added and synced worklog: local_id={}, provider_id={}",
@@ -447,44 +524,6 @@ impl WorklogService {
         );
 
         Ok(saved_entry)
-    }
-
-    /// Delete a worklog entry both locally and from the issue tracker
-    ///
-    /// This is useful for CLI operations where you want immediate deletion.
-    /// For UI operations, consider using `delete()` + `SyncService` for proper tombstone handling.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The local ID of the worklog entry to delete
-    ///
-    /// # Errors
-    ///
-    /// Returns `WorklogError` if the entry is not found, or if local/remote deletion fails
-    pub async fn delete_and_sync(&self, id: &str) -> Result<(), WorklogError> {
-        // First, get the entry to find the provider worklog ID
-        let entry =
-            self.repository.find_by_id(id).await?.ok_or_else(|| {
-                WorklogError::EntryNotFound(format!("Worklog entry not found: {id}"))
-            })?;
-
-        // If it was synced to provider, delete from there first
-        if entry.synced_to_provider {
-            if let (Some(issue_key), Some(provider_id)) =
-                (&entry.issue_key, &entry.provider_worklog_id)
-            {
-                self.issue_tracker
-                    .delete_worklog(issue_key, provider_id)
-                    .await?;
-                info!("Deleted worklog from issue tracker: {provider_id}");
-            }
-        }
-
-        // Then delete locally (this will soft-delete and create tombstone)
-        self.repository.delete(id).await?;
-        info!("Deleted worklog locally: {id}");
-
-        Ok(())
     }
 
     /// Fetch worklogs for an issue from the remote issue tracker
@@ -541,14 +580,10 @@ mod tests {
                     .try_into()
                     .expect("Test duration too large for i32")
             }),
-            synced_to_provider: false,
             provider_worklog_id: None,
+            hidden_at: None,
             created_at: started_at,
             updated_at: started_at,
-            deleted_at: None,
-            last_synced_at: None,
-            version: 1,
-            has_conflict: false,
         }
     }
 
@@ -783,7 +818,7 @@ mod tests {
             .times(1)
             .returning(move || Ok(Some(active_clone.clone())));
         mock_repo
-            .expect_delete()
+            .expect_delete_local()
             .with(eq("active-id"))
             .times(1)
             .returning(|_| Ok(()));
@@ -1065,7 +1100,7 @@ mod tests {
     async fn test_delete_success() {
         let mut mock_repo = MockWorklogRepository::new();
         mock_repo
-            .expect_delete()
+            .expect_hide()
             .with(eq("id-1"))
             .times(1)
             .returning(|_| Ok(()));
@@ -1166,6 +1201,7 @@ mod tests {
             .expect_add()
             .times(1)
             .returning(|_| Ok("local-123".to_string()));
+        mock_repo.expect_update().times(1).returning(|_| Ok(()));
 
         let mut mock_tracker = MockIssueTrackerClient::new();
         mock_tracker
@@ -1179,14 +1215,19 @@ mod tests {
 
         assert_eq!(result.id, Some("local-123".to_string()));
         assert_eq!(result.provider_worklog_id, Some("provider-456".to_string()));
-        assert!(result.synced_to_provider);
+        assert!(result.is_mirror());
     }
 
     #[tokio::test]
-    async fn test_add_and_sync_tracker_failure() {
+    async fn test_add_and_sync_tracker_failure_leaves_draft() {
         let entry = create_test_entry(None, Some("PROJ-1"), Local::now(), Some(Local::now()));
 
-        let mock_repo = MockWorklogRepository::new();
+        let mut mock_repo = MockWorklogRepository::new();
+        mock_repo
+            .expect_add()
+            .times(1)
+            .returning(|_| Ok("local-123".to_string()));
+        mock_repo.expect_update().times(0);
 
         let mut mock_tracker = MockIssueTrackerClient::new();
         mock_tracker
@@ -1200,89 +1241,6 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Sync failed"));
-    }
-
-    #[tokio::test]
-    async fn test_delete_and_sync_success() {
-        let mut entry = create_test_entry(
-            Some("id-1"),
-            Some("PROJ-1"),
-            Local::now(),
-            Some(Local::now()),
-        );
-        entry.synced_to_provider = true;
-        entry.provider_worklog_id = Some("provider-123".to_string());
-        let entry_clone = entry.clone();
-
-        let mut mock_repo = MockWorklogRepository::new();
-        mock_repo
-            .expect_find_by_id()
-            .with(eq("id-1"))
-            .times(1)
-            .returning(move |_| Ok(Some(entry_clone.clone())));
-        mock_repo
-            .expect_delete()
-            .with(eq("id-1"))
-            .times(1)
-            .returning(|_| Ok(()));
-
-        let mut mock_tracker = MockIssueTrackerClient::new();
-        mock_tracker
-            .expect_delete_worklog()
-            .with(eq("PROJ-1"), eq("provider-123"))
-            .times(1)
-            .returning(|_, _| Ok(()));
-
-        let service = WorklogService::new(Arc::new(mock_repo), Arc::new(mock_tracker));
-
-        let result = service.delete_and_sync("id-1").await;
-
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_delete_and_sync_not_synced() {
-        let entry = create_test_entry(
-            Some("id-1"),
-            Some("PROJ-1"),
-            Local::now(),
-            Some(Local::now()),
-        );
-        // Not synced: synced_to_provider = false, no provider_worklog_id
-        let entry_clone = entry.clone();
-
-        let mut mock_repo = MockWorklogRepository::new();
-        mock_repo
-            .expect_find_by_id()
-            .times(1)
-            .returning(move |_| Ok(Some(entry_clone.clone())));
-        mock_repo.expect_delete().times(1).returning(|_| Ok(()));
-
-        let mut mock_tracker = MockIssueTrackerClient::new();
-        mock_tracker.expect_delete_worklog().times(0); // Should not delete from tracker
-
-        let service = WorklogService::new(Arc::new(mock_repo), Arc::new(mock_tracker));
-
-        let result = service.delete_and_sync("id-1").await;
-
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_delete_and_sync_not_found() {
-        let mut mock_repo = MockWorklogRepository::new();
-        mock_repo
-            .expect_find_by_id()
-            .times(1)
-            .returning(|_| Ok(None));
-
-        let mock_tracker = MockIssueTrackerClient::new();
-        let service = WorklogService::new(Arc::new(mock_repo), Arc::new(mock_tracker));
-
-        let result = service.delete_and_sync("nonexistent").await;
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("not found"));
     }
 
     #[tokio::test]
@@ -1338,5 +1296,28 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("API error"));
+    }
+
+    #[tokio::test]
+    async fn test_find_all_including_hidden_returns_all_entries() {
+        let now = Local::now();
+        let visible = create_test_entry(Some("id-1"), Some("PROJ-1"), now, Some(now));
+        let mut hidden = create_test_entry(Some("id-2"), Some("PROJ-2"), now, Some(now));
+        hidden.hide(now);
+        let entries = vec![visible, hidden];
+        let entries_clone = entries.clone();
+
+        let mut mock_repo = MockWorklogRepository::new();
+        mock_repo
+            .expect_find_all_including_hidden()
+            .times(1)
+            .returning(move || Ok(entries_clone.clone()));
+
+        let mock_tracker = MockIssueTrackerClient::new();
+        let service = WorklogService::new(Arc::new(mock_repo), Arc::new(mock_tracker));
+
+        let result = service.find_all_including_hidden().await.unwrap();
+
+        assert_eq!(result, entries);
     }
 }

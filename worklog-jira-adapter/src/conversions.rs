@@ -56,7 +56,6 @@ pub fn worklog_entry_from_jira(
 ) -> WorklogEntry {
     use chrono::Local;
 
-    let now = Local::now();
     WorklogEntry {
         id: None,
         issue_key: Some(issue_key.to_string()),
@@ -66,17 +65,13 @@ pub fn worklog_entry_from_jira(
                 + chrono::Duration::seconds(i64::from(jira_worklog.timeSpentSeconds)))
             .with_timezone(&Local),
         ),
+        time_spent_seconds: Some(jira_worklog.timeSpentSeconds),
         comment: jira_worklog.comment.clone(),
         tags: Vec::new(),
-        time_spent_seconds: Some(jira_worklog.timeSpentSeconds),
-        synced_to_provider: true,
         provider_worklog_id: Some(jira_worklog.id.clone()),
+        hidden_at: None,
         created_at: jira_worklog.created.with_timezone(&Local),
         updated_at: jira_worklog.updated.with_timezone(&Local),
-        deleted_at: None,
-        last_synced_at: Some(now), // Just synced from Jira
-        version: 1,
-        has_conflict: false,
     }
 }
 

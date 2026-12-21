@@ -61,7 +61,7 @@ pub(crate) enum Command {
     Start(Start),
     /// Stops current timer
     Stop(Stop),
-    /// Synchronize the local data store with remote Jira work logs
+    /// Refresh worklogs from Jira and upload local drafts
     Sync(Synchronisation),
 }
 
@@ -81,6 +81,9 @@ pub(crate) struct Add {
     pub started: Option<DateTime<Local>>,
     #[arg(name = "comment", short, long)]
     pub comment: Option<String>,
+    /// Add locally without syncing to Jira (for offline use or testing)
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Args)]
@@ -89,6 +92,9 @@ pub(crate) struct Del {
     pub issue_id: String,
     #[arg(short = 'w', long, required = true)]
     pub worklog_id: String,
+    /// Hide the entry locally instead of deleting it from Jira
+    #[arg(long)]
+    pub local_only: bool,
 }
 
 #[derive(Args)]
@@ -158,34 +164,6 @@ pub(crate) struct Codes {
 }
 
 #[derive(Args)]
-pub(crate) struct Synchronisation {
-    #[arg(name = "started", short, long, value_parser = crate::date_utils::DateTimeParser)]
-    /// The default is to sync for the current month, but you may specify an ISO8601 date from which
-    /// data should be synchronised
-    pub started: Option<DateTime<Local>>,
-    #[arg(
-        name = "issues",
-        short,
-        long,
-        long_help = "Limit synchronisation to these issues",
-        group = "sync_targets"
-    )]
-    pub issues: Vec<String>,
-    /// Synchronise all work logs for all issues in the list of projects
-    #[arg(
-        name = "projects",
-        short,
-        long,
-        long_help = "Limit synchronisation to these projects",
-        group = "sync_targets"
-    )]
-    pub projects: Vec<String>,
-    /// Retrieves all registered Jira users, not just you
-    #[arg(short, long)]
-    pub all_users: bool,
-}
-
-#[derive(Args)]
 pub(crate) struct Start {
     #[arg(short, long, long_help = "Issue to start timer on")]
     pub issue: String,
@@ -226,4 +204,47 @@ pub(crate) struct Stop {
     pub comment: Option<String>,
     #[arg(short, long, long_help = "Discard the active work log entry")]
     pub discard: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct Synchronisation {
+    /// Sets the start of the refresh window (default: last 30 days; minimum 1 day; rounded up to
+    /// whole days)
+    #[arg(name = "started", short, long, value_parser = crate::date_utils::DateTimeParser)]
+    pub started: Option<DateTime<Local>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn sync_command_accepts_started_and_rejects_force_flags() {
+        let opts = Opts::try_parse_from(["timesheet", "sync", "--started", "2026-12-01"]).unwrap();
+        match opts.cmd {
+            Command::Sync(sync) => assert!(sync.started.is_some()),
+            _ => panic!("expected sync command"),
+        }
+        assert!(Opts::try_parse_from(["timesheet", "sync", "--force-local", "wl-1"]).is_err());
+        assert!(Opts::try_parse_from(["timesheet", "sync", "--force-remote", "wl-1"]).is_err());
+    }
+
+    #[test]
+    fn del_command_accepts_local_only_flag() {
+        let opts = Opts::try_parse_from([
+            "timesheet",
+            "del",
+            "-i",
+            "PROJ-1",
+            "-w",
+            "123",
+            "--local-only",
+        ])
+        .unwrap();
+        match opts.cmd {
+            Command::Del(del) => assert!(del.local_only),
+            _ => panic!("expected del command"),
+        }
+    }
 }

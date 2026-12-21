@@ -127,6 +127,27 @@ pub trait IssueTrackerClient: Send + Sync {
     /// - Network error
     async fn sync_worklog(&self, entry: &WorklogEntry) -> WorklogResult<String>;
 
+    /// Update an existing worklog entry in the issue tracker in place
+    ///
+    /// This modifies the worklog identified by `entry.provider_worklog_id` on the
+    /// issue identified by `entry.issue_key` without deleting and recreating it.
+    ///
+    /// # Arguments
+    /// * `entry` - The completed worklog entry with a provider worklog ID and issue key
+    ///
+    /// # Returns
+    /// Ok(()) on success
+    ///
+    /// # Errors
+    /// Returns error if:
+    /// - Entry is still active (not stopped)
+    /// - Entry has no `issue_key` or `provider_worklog_id`
+    /// - Entry duration is not positive
+    /// - The remote worklog does not exist (`WorklogError::RemoteNotFound`)
+    /// - Authentication fails
+    /// - Network error
+    async fn update_worklog(&self, entry: &WorklogEntry) -> WorklogResult<()>;
+
     /// Get information about the current authenticated user
     ///
     /// # Returns

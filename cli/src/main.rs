@@ -23,8 +23,13 @@
 //! ```
 //!
 //! ### Deleting Work Logs
+//! Delete a worklog from Jira and hide it locally:
 //! ```bash
 //! timesheet del -i PROJ-123 -w 12345
+//! ```
+//! Hide a worklog locally without touching Jira:
+//! ```bash
+//! timesheet del -i PROJ-123 -w 12345 --local-only
 //! ```
 //!
 //! ### Viewing Status
@@ -49,6 +54,8 @@
 //! ```
 //!
 //! ### Synchronizing with Jira
+//! Refreshes recent Jira worklogs into local mirrors and uploads local drafts.
+//! It never deletes Jira worklogs.
 //! ```bash
 //! timesheet sync
 //! ```
@@ -90,6 +97,7 @@ async fn main() -> Result<(), WorklogError> {
                 issue_key: add_cmd.issue,
                 started: add_cmd.started,
                 comment: add_cmd.comment,
+                offline: add_cmd.offline,
             };
             add::execute(&services, options).await?;
         }
@@ -99,6 +107,7 @@ async fn main() -> Result<(), WorklogError> {
             let options = del::DeleteOptions {
                 issue_key: del.issue_id,
                 worklog_id: del.worklog_id,
+                local_only: del.local_only,
             };
             del::execute(&services, options).await?;
         }
@@ -124,17 +133,6 @@ async fn main() -> Result<(), WorklogError> {
             }
         }
 
-        Command::Sync(sync_cmd) => {
-            let services = services::get_services()?;
-            let options = sync::SyncOptions {
-                started: sync_cmd.started,
-                all_users: sync_cmd.all_users,
-                projects: sync_cmd.projects,
-                issues: sync_cmd.issues,
-            };
-            sync::execute(&services, options).await?;
-        }
-
         Command::Start(start_opts) => {
             let services = services::get_services()?;
             let options = start_timer::StartTimerOptions {
@@ -155,6 +153,14 @@ async fn main() -> Result<(), WorklogError> {
             let stop_time = stop_opts.stopped_at.unwrap_or_else(chrono::Local::now);
             stop_timer::stop_timer(&services, stop_time, stop_opts.comment.clone()).await?;
         } // Stop
+
+        Command::Sync(sync_cmd) => {
+            let services = services::get_services()?;
+            let options = sync::SyncOptions {
+                started: sync_cmd.started,
+            };
+            sync::execute(&services, options).await?;
+        }
     }
     Ok(())
 }

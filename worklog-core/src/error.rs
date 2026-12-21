@@ -48,6 +48,13 @@ pub enum WorklogError {
     #[error("Issue tracker error: {0}")]
     IssueTrackerError(String),
 
+    /// Remote worklog not found on the issue tracker
+    #[error("Remote worklog {worklog_id} not found on issue {issue_key}")]
+    RemoteNotFound {
+        issue_key: String,
+        worklog_id: String,
+    },
+
     /// Authentication error
     #[error("Authentication error: {0}")]
     AuthenticationError(String),
@@ -81,5 +88,37 @@ impl WorklogError {
             self,
             WorklogError::ValidationError(_) | WorklogError::InvalidIssueKey(_)
         )
+    }
+
+    /// Check if this is a typed remote worklog not-found error
+    #[must_use]
+    pub fn is_remote_not_found(&self) -> bool {
+        matches!(self, WorklogError::RemoteNotFound { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_not_found_display_and_classification() {
+        let err = WorklogError::RemoteNotFound {
+            issue_key: "PROJ-404".to_string(),
+            worklog_id: "wl-1".to_string(),
+        };
+
+        let message = err.to_string();
+        assert!(message.contains("wl-1"));
+        assert!(message.contains("PROJ-404"));
+        assert_eq!(message, "Remote worklog wl-1 not found on issue PROJ-404");
+        assert!(err.is_remote_not_found());
+        assert!(!err.is_tracker_error());
+    }
+
+    #[test]
+    fn other_errors_are_not_remote_not_found() {
+        let err = WorklogError::IssueTrackerError("404 Not found".to_string());
+        assert!(!err.is_remote_not_found());
     }
 }

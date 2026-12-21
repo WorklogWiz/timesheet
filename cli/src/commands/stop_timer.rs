@@ -55,13 +55,11 @@ pub async fn stop_timer(
     );
 
     // Report sync status
-    if entry.synced_to_provider {
-        if let Some(provider_id) = &entry.provider_worklog_id {
-            info!("Worklog synced to Jira (ID: {provider_id})");
-        }
+    if let Some(provider_id) = &entry.provider_worklog_id {
+        info!("Worklog synced to Jira (ID: {provider_id})");
     } else if entry.issue_key.is_some() {
         eprintln!("Warning: Worklog saved locally but not synced to Jira.");
-        eprintln!("Use 'timesheet sync' to retry syncing later.");
+        eprintln!("Use 'timesheet sync' to upload drafts later.");
     }
 
     Ok(())

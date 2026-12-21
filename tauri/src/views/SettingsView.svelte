@@ -22,11 +22,31 @@
     user: '',
     auth_type: 'token',
     token: '',
+    projects: [],
   };
+  let projectsInput = '';
   let originalToken = '';
+
+  function parseProjectsInput(raw: string): string[] {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const part of raw.split(',')) {
+      const key = part.trim().toUpperCase();
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        result.push(key);
+      }
+    }
+    return result;
+  }
   let testingConnection = false;
   let connectionResult = '';
   let savingConfig = false;
+
+  // Live connection status (verified against Jira, not just "config exists")
+  type ConnectionStatus = 'unknown' | 'verifying' | 'connected' | 'error';
+  let connectionStatus: ConnectionStatus = 'unknown';
+  let connectionError = '';
 
   // OAuth configuration
   let oauthConfig: OAuthConfig = {
@@ -46,11 +66,25 @@
       const config = await api.getJiraConfig();
       if (config) {
         jiraConfigured = true;
-        jiraConfig = config;
-        originalToken = config.token; // Store to detect changes
+        jiraConfig = { ...config, projects: config.projects ?? [] };
+        projectsInput = jiraConfig.projects.join(', ');
+        originalToken = config.token;
+        await verifyStoredConnection();
       }
     } catch (error) {
       console.error('Failed to load Jira config:', error);
+    }
+  }
+
+  async function verifyStoredConnection() {
+    connectionStatus = 'verifying';
+    connectionError = '';
+    try {
+      await api.verifyJiraConnection();
+      connectionStatus = 'connected';
+    } catch (e) {
+      connectionStatus = 'error';
+      connectionError = e instanceof Error ? e.message : String(e);
     }
   }
 
@@ -82,16 +116,20 @@
     savingConfig = true;
     try {
       // Only save if token was actually changed (not the placeholder)
+      const projects = parseProjectsInput(projectsInput);
       const configToSave = {
         ...jiraConfig,
+        projects,
         token: jiraConfig.token === '***' ? originalToken : jiraConfig.token,
       };
 
       await api.saveJiraConfig(configToSave);
+      jiraConfig = { ...configToSave };
       jiraConfigured = true;
       showJiraForm = false;
       originalToken = jiraConfig.token;
       syncResult = 'Jira configuration saved successfully. Restart the app to use the new configuration.';
+      await verifyStoredConnection();
     } catch (error) {
       syncResult = `Failed to save configuration: ${error}`;
     } finally {
@@ -113,7 +151,9 @@
         user: '',
         auth_type: 'token',
         token: '',
+        projects: [],
       };
+      projectsInput = '';
       originalToken = '';
       syncResult = 'Jira configuration removed. Restart the app to work in local-only mode.';
     } catch (error) {
@@ -131,13 +171,13 @@
     oauthResult = 'Opening browser for authorization...';
 
     try {
-      // Start OAuth flow - this will open the browser and wait for callback
-      const authCode = await api.startOAuthFlow(oauthConfig);
+      // Start OAuth flow — opens the browser and waits for the callback
+      const { code: authCode, redirect_uri: redirectUri } = await api.startOAuthFlow(oauthConfig);
 
       oauthResult = 'Exchanging authorization code for access token...';
 
-      // Exchange auth code for access token
-      const tokenResponse = await api.exchangeOAuthCode(authCode, oauthConfig);
+      // Exchange auth code for access token (redirect_uri must match the one used above)
+      const tokenResponse = await api.exchangeOAuthCode(authCode, redirectUri, oauthConfig);
 
       oauthResult = 'Getting user information...';
 
@@ -210,12 +250,27 @@
     <h2>Jira Integration</h2>
 
     {#if jiraConfigured && !showJiraForm}
-      <div class="config-status">
-        <div class="status-indicator connected"></div>
+      <div class="config-status" class:error-state={connectionStatus === 'error'}>
+        <div class="status-indicator {connectionStatus}"></div>
         <div>
-          <div class="status-text">Connected to {jiraConfig.url}</div>
-          <div class="status-subtext">User: {jiraConfig.user}</div>
+          {#if connectionStatus === 'verifying'}
+            <div class="status-text">Verifying connection to {jiraConfig.url}…</div>
+          {:else if connectionStatus === 'connected'}
+            <div class="status-text">Connected to {jiraConfig.url}</div>
+            <div class="status-subtext">User: {jiraConfig.user}</div>
+            <div class="status-subtext">Projects: {jiraConfig.projects.length > 0 ? jiraConfig.projects.join(', ') : 'All projects'}</div>
+          {:else if connectionStatus === 'error'}
+            <div class="status-text status-text-error">Cannot reach {jiraConfig.url}</div>
+            <div class="status-subtext status-subtext-error">{connectionError}</div>
+          {:else}
+            <div class="status-text">Configured for {jiraConfig.url}</div>
+            <div class="status-subtext">User: {jiraConfig.user}</div>
+            <div class="status-subtext">Projects: {jiraConfig.projects.length > 0 ? jiraConfig.projects.join(', ') : 'All projects'}</div>
+          {/if}
         </div>
+        {#if connectionStatus === 'error'}
+          <button class="retry-btn" on:click={verifyStoredConnection}>Retry</button>
+        {/if}
       </div>
 
       <div class="button-group">
@@ -242,6 +297,19 @@
             placeholder="your-email@example.com"
             bind:value={jiraConfig.user}
           />
+        </div>
+
+        <div class="form-group">
+          <label for="jiraProjects">Projects / Spaces:</label>
+          <input
+            id="jiraProjects"
+            type="text"
+            placeholder="All projects (e.g. TIME, BTS)"
+            bind:value={projectsInput}
+          />
+          <div class="help-text">
+            Comma-separated Jira project keys to fetch issues from. Leave empty for all projects. Restart the app after saving.
+          </div>
         </div>
 
         <div class="form-group">
@@ -438,11 +506,38 @@
     margin-bottom: 16px;
   }
 
+  .config-status.error-state {
+    border: 1px solid rgba(255, 59, 48, 0.35);
+  }
+
   .status-indicator {
     width: 12px;
     height: 12px;
     border-radius: 50%;
+    flex-shrink: 0;
+    background: #8e8e93; /* unknown */
+  }
+
+  .status-indicator.connected {
     background: #30d158;
+  }
+
+  .status-indicator.error {
+    background: #ff3b30;
+  }
+
+  .status-indicator.verifying {
+    background: #ff9f0a;
+    animation: pulse 1s ease-in-out infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+
+  .config-status {
+    align-items: flex-start;
   }
 
   .status-text {
@@ -450,10 +545,25 @@
     color: var(--text-primary);
   }
 
+  .status-text-error {
+    color: #ff3b30;
+  }
+
   .status-subtext {
     font-size: 12px;
     color: var(--text-secondary);
     margin-top: 2px;
+  }
+
+  .status-subtext-error {
+    color: #ff3b30;
+    opacity: 0.85;
+  }
+
+  .retry-btn {
+    margin-left: auto;
+    padding: 4px 10px;
+    font-size: 12px;
   }
 
   .jira-form {

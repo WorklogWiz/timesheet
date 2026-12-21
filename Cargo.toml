@@ -7,6 +7,7 @@ members = [
     "worklog-config",
     "cli",
     "tauri/src-tauri",
+    "sync-integration-tests",
 ]
 # Set the resolver to "2" to match the 2021 edition
 resolver = "2"
@@ -17,11 +18,9 @@ version = "0.12.0"
 [workspace.dependencies]
 tokio = { version = "1.*" }
 chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10.3"
 serde = { version = "1" }
 serde_json = { version = "1" }
 log = "0.4"
 env_logger = "0.11.8"
 anyhow = "1"
 thiserror = "2.0.12"
-lazy_static = { version = "1.5" }

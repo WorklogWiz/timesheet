@@ -133,7 +133,10 @@ async fn start_timer(
         .map_err(|e| e.to_string())?;
 
     // Update UI timer state
-    timer_state.lock().unwrap().start();
+    timer_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .start();
 
     // Update tray icon
     update_tray_menu(&app, true);
@@ -168,7 +171,7 @@ async fn stop_timer(
         .ok_or_else(|| "No active timer".to_string())?;
 
     // Update UI timer state
-    timer_state.lock().unwrap().stop();
+    timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
 
     // Update tray icon
     update_tray_menu(&app, false);
@@ -191,7 +194,7 @@ async fn handle_sleep_stop(
         .await
     {
         Some(session) => {
-            timer_state.lock().unwrap().stop();
+            timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
             update_tray_menu(&app, false);
             let _ = app.emit("session-updated", ());
             Ok(Some(session))
@@ -246,13 +249,19 @@ async fn test_sleep_notification(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 fn get_current_time(timer_state: tauri::State<Arc<Mutex<TimerState>>>) -> String {
-    timer_state.lock().unwrap().get_elapsed_time()
+    timer_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_elapsed_time()
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 fn is_in_progress(timer_state: tauri::State<Arc<Mutex<TimerState>>>) -> bool {
-    timer_state.lock().unwrap().is_running()
+    timer_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_running()
 }
 
 #[tauri::command]
@@ -327,7 +336,7 @@ async fn update_session(
     end_date: Option<String>,
     issue_key: Option<String>,
     comment: Option<String>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     use chrono::DateTime;
 
     // Parse dates
@@ -338,44 +347,10 @@ async fn update_session(
         .map(|s| s.parse().map_err(|e| format!("Invalid end date: {e}")))
         .transpose()?;
 
-    // Get existing entry
-    let mut entry = timesheet
-        .find_worklog_by_id(&id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Worklog entry {id} not found"))?;
-
-    // Update fields
-    entry.started_at = started_at.with_timezone(&chrono::Local);
-    entry.stopped_at = stopped_at.map(|dt| dt.with_timezone(&chrono::Local));
-    entry.issue_key = issue_key;
-    entry.comment = comment;
-
-    // Mark as modified locally (but keep provider_worklog_id for conflict detection)
-    // Set updated_at to now, but DON'T update last_synced_at
-    // This allows sync to detect conflicts if remote was also modified
-    entry.synced_to_provider = false;
-    entry.updated_at = chrono::Local::now();
-    // Keep provider_worklog_id to maintain link to remote entry
-
-    // Recalculate duration if stopped
-    if let Some(stopped) = entry.stopped_at {
-        let duration = stopped.signed_duration_since(entry.started_at);
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            entry.time_spent_seconds = Some(duration.num_seconds() as i32);
-        }
-    } else {
-        entry.time_spent_seconds = None;
-    }
-
-    // Update in database
     timesheet
-        .update_worklog_entry(&entry)
+        .update_session(&id, started_at, stopped_at, issue_key, comment)
         .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -383,9 +358,91 @@ async fn update_session(
 async fn delete_session(
     timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
     id: String,
+    scope: Option<String>,
 ) -> Result<(), String> {
     timesheet
-        .delete_worklog(&id)
+        .delete_session(&id, scope.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn refresh_from_jira(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    days_back: Option<i64>,
+) -> Result<worklog_core::RefreshResult, String> {
+    timesheet
+        .refresh(days_back)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn refresh_all_from_jira(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+) -> Result<worklog_core::RefreshResult, String> {
+    timesheet.refresh_all().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn push_drafts(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    force_draft_ids: Option<Vec<String>>,
+) -> Result<worklog_core::PushResult, String> {
+    let force_draft_ids = force_draft_ids.unwrap_or_default();
+    timesheet
+        .push_drafts(&force_draft_ids)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn get_hidden_sessions(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+) -> Result<Vec<WorkSession>, String> {
+    timesheet
+        .get_hidden_timers()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn restore_session(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    id: String,
+) -> Result<(), String> {
+    timesheet
+        .unhide_worklog(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn link_draft(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    local_id: String,
+    provider_worklog_id: String,
+) -> Result<worklog_core::WorklogEntry, String> {
+    timesheet
+        .link_draft(&local_id, &provider_worklog_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn update_session_tags(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    id: String,
+    tags: Vec<String>,
+) -> Result<(), String> {
+    timesheet
+        .update_tags(&id, &tags)
         .await
         .map_err(|e| e.to_string())
 }
@@ -396,7 +453,7 @@ async fn assign_issue_to_session(
     timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
     session_id: String,
     issue_key: String,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     timesheet
         .assign_issue_to_session(&session_id, &issue_key)
         .await
@@ -435,30 +492,14 @@ async fn get_all_jira_issues(
         .collect())
 }
 
-#[tauri::command]
-async fn sync_to_jira(
-    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
-) -> Result<usize, String> {
-    timesheet.sync_to_jira().await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-async fn sync_from_jira(
-    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
-    days_back: Option<i64>,
-) -> Result<usize, String> {
-    timesheet
-        .sync_from_jira(days_back)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct JiraConfig {
     url: String,
     user: String,
     auth_type: String, // "token" or "oauth"
     token: String,
+    #[serde(default)]
+    projects: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -472,6 +513,12 @@ struct OAuthTokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: u64,
+}
+
+#[derive(serde::Serialize)]
+struct OAuthFlowResult {
+    code: String,
+    redirect_uri: String,
 }
 
 #[tauri::command]
@@ -502,6 +549,7 @@ fn get_jira_config() -> Result<Option<JiraConfig>, String> {
                     "***".to_string()
                 },
                 auth_type: "token".to_string(), // Currently only token auth is used
+                projects: cfg.issue_tracker.get_projects(),
             }))
         }
         Err(_) => Ok(None),
@@ -512,9 +560,16 @@ fn get_jira_config() -> Result<Option<JiraConfig>, String> {
 async fn save_jira_config(config: JiraConfig) -> Result<(), String> {
     use worklog_config::config::{self, AppConfiguration, IssueTrackerConfiguration};
 
-    // Load existing config or create default
-    let storage = config::load_with_keychain_lookup()
-        .map(|cfg| cfg.storage)
+    // Load existing config or create default. Preserve existing issue tracker
+    // settings (notably the real token when the UI sends the "***" placeholder).
+    let existing = config::load_with_keychain_lookup().ok();
+    let storage = existing
+        .as_ref()
+        .map(|cfg| cfg.storage.clone())
+        .unwrap_or_default();
+    let mut tracker_config = existing
+        .as_ref()
+        .map(|cfg| cfg.issue_tracker.config.clone())
         .unwrap_or_default();
 
     let url = config
@@ -522,16 +577,28 @@ async fn save_jira_config(config: JiraConfig) -> Result<(), String> {
         .trim_start_matches("https://")
         .trim_start_matches("http://");
 
-    let mut tracker_config = std::collections::HashMap::new();
     tracker_config.insert("username".to_string(), config.user);
-    tracker_config.insert("token".to_string(), config.token);
+    if !config.token.is_empty() && config.token != "***" {
+        tracker_config.insert("token".to_string(), config.token);
+    }
+    tracker_config.entry("token".to_string()).or_default();
+
+    let projects = config::IssueTrackerConfiguration::parse_projects(&config.projects.join(","));
+    if projects.is_empty() {
+        tracker_config.remove("projects");
+    } else {
+        tracker_config.insert("projects".to_string(), projects.join(","));
+    }
+
+    let mut issue_tracker = IssueTrackerConfiguration {
+        url: format!("jira://{url}"),
+        config: tracker_config,
+    };
+    issue_tracker.set_projects(&projects);
 
     let app_config = AppConfiguration {
         storage,
-        issue_tracker: IssueTrackerConfiguration {
-            url: format!("jira://{url}"),
-            config: tracker_config,
-        },
+        issue_tracker,
         jira: None,
         application_data: None,
     };
@@ -575,8 +642,7 @@ fn remove_jira_config() -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn start_oauth_flow(oauth_config: OAuthConfig) -> Result<String, String> {
-    use std::sync::{Arc, Mutex};
+async fn start_oauth_flow(oauth_config: OAuthConfig) -> Result<OAuthFlowResult, String> {
     use tiny_http::{Response, Server};
     use url::Url;
 
@@ -584,14 +650,22 @@ async fn start_oauth_flow(oauth_config: OAuthConfig) -> Result<String, String> {
     let state = uuid::Uuid::new_v4().to_string();
     let state_clone = state.clone();
 
-    // Start local server on port 8080 to receive callback
-    let server = Server::http("127.0.0.1:8080")
-        .map_err(|e| format!("Failed to start callback server: {e}"))?;
-    let auth_code = Arc::new(Mutex::new(None::<String>));
-    let auth_code_clone = auth_code.clone();
+    // Bind to port 0 so the OS picks a free port
+    let server =
+        Server::http("127.0.0.1:0").map_err(|e| format!("Failed to start callback server: {e}"))?;
 
-    // Build authorization URL
-    let mut auth_url = Url::parse("https://auth.atlassian.com/authorize").unwrap();
+    let port = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| "Failed to determine callback server port".to_string())?
+        .port();
+
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let redirect_uri_clone = redirect_uri.clone();
+
+    // Build authorization URL (static string — parse always succeeds)
+    let mut auth_url = Url::parse("https://auth.atlassian.com/authorize")
+        .expect("static Atlassian auth URL is always valid");
     auth_url
         .query_pairs_mut()
         .append_pair("audience", "api.atlassian.com")
@@ -600,7 +674,7 @@ async fn start_oauth_flow(oauth_config: OAuthConfig) -> Result<String, String> {
             "scope",
             "read:jira-work read:jira-user write:jira-work offline_access",
         )
-        .append_pair("redirect_uri", "http://127.0.0.1:8080/callback")
+        .append_pair("redirect_uri", &redirect_uri)
         .append_pair("state", &state)
         .append_pair("response_type", "code")
         .append_pair("prompt", "consent");
@@ -612,45 +686,47 @@ async fn start_oauth_flow(oauth_config: OAuthConfig) -> Result<String, String> {
         return Err(format!("Failed to open browser: {e}"));
     }
 
-    // Wait for callback in a background task
-    tokio::spawn(async move {
+    // Channel to receive the authorization code from the blocking HTTP handler
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+
+    // Run the blocking HTTP server on a dedicated thread
+    tokio::task::spawn_blocking(move || {
         if let Some(request) = server.incoming_requests().next() {
-            let url = format!("http://127.0.0.1:8080{}", request.url());
+            let url = format!("http://127.0.0.1:{port}{}", request.url());
             if let Ok(parsed_url) = Url::parse(&url) {
                 let params: std::collections::HashMap<_, _> = parsed_url.query_pairs().collect();
 
                 // Verify state to prevent CSRF
                 if params.get("state") == Some(&state_clone.as_str().into()) {
                     if let Some(code) = params.get("code") {
-                        *auth_code_clone.lock().unwrap() = Some(code.to_string());
+                        let _ = tx.send(code.to_string());
                         let _ = request.respond(Response::from_string(
-                            "Authorization successful! You can close this window and return to the app."
+                            "Authorization successful! You can close this window and return to the app.",
                         ));
                         return;
                     }
                 }
-
-                let _ = request.respond(Response::from_string(
-                    "Authorization failed. Please try again.",
-                ));
             }
+            let _ = request.respond(Response::from_string(
+                "Authorization failed. Please try again.",
+            ));
         }
     });
 
-    // Wait for authorization code (with timeout)
-    for _ in 0..60 {
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-        if let Some(code) = auth_code.lock().unwrap().as_ref() {
-            return Ok(code.clone());
-        }
+    // Wait up to 60 seconds for the authorization code
+    match tokio::time::timeout(tokio::time::Duration::from_secs(60), rx).await {
+        Ok(Ok(code)) => Ok(OAuthFlowResult {
+            code,
+            redirect_uri: redirect_uri_clone,
+        }),
+        _ => Err("Authorization timeout. Please try again.".to_string()),
     }
-
-    Err("Authorization timeout. Please try again.".to_string())
 }
 
 #[tauri::command]
 async fn exchange_oauth_code(
     code: String,
+    redirect_uri: String,
     oauth_config: OAuthConfig,
 ) -> Result<OAuthTokenResponse, String> {
     let client = reqwest::Client::new();
@@ -660,7 +736,7 @@ async fn exchange_oauth_code(
         ("client_id", &oauth_config.client_id),
         ("client_secret", &oauth_config.client_secret),
         ("code", &code),
-        ("redirect_uri", "http://127.0.0.1:8080/callback"),
+        ("redirect_uri", redirect_uri.as_str()),
     ];
 
     let response = client
@@ -696,6 +772,20 @@ struct JiraUser {
     #[serde(rename = "emailAddress")]
     email_address: String,
 }
+
+// ============== Connection Health ==============
+
+#[tauri::command]
+async fn verify_jira_connection(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+) -> Result<(), String> {
+    timesheet
+        .verify_jira_connection()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ============== OAuth Commands ==============
 
 #[tauri::command]
 async fn get_oauth_user_info(access_token: String) -> Result<String, String> {
@@ -758,19 +848,28 @@ fn create_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, Box<dyn std::er
     let timer_state = app.try_state::<Arc<Mutex<TimerState>>>();
     let has_active_timer = timer_state
         .as_ref()
-        .is_some_and(|state| state.lock().unwrap().is_running());
+        .is_some_and(|state| state.lock().unwrap_or_else(|e| e.into_inner()).is_running());
 
     // Check if we're awaiting a sleep wake response
     let sleep_wake_state = app.try_state::<Arc<Mutex<SleepWakeState>>>();
-    let awaiting_response = sleep_wake_state
-        .as_ref()
-        .is_some_and(|state| state.lock().unwrap().awaiting_response);
+    let awaiting_response = sleep_wake_state.as_ref().is_some_and(|state| {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .awaiting_response
+    });
 
     if awaiting_response {
         // Show sleep wake response options
         let sleep_duration = sleep_wake_state
             .as_ref()
-            .map(|state| state.lock().unwrap().sleep_duration.clone())
+            .map(|state| {
+                state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sleep_duration
+                    .clone()
+            })
             .unwrap_or_default();
 
         let title = MenuItem::with_id(
@@ -958,7 +1057,10 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             eprintln!("Failed to start timer for {issue_key_owned}: {e}");
         } else {
             println!("Started timer for issue: {issue_key_owned}");
-            timer_state.lock().unwrap().start();
+            timer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .start();
             update_tray_menu(app, true);
             let _ = app.emit("timer-started", ());
         }
@@ -969,7 +1071,10 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
         "sleep_continue" => {
             // User was working during sleep - keep timer running with sleep time counted
             let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
-            sleep_wake_state.lock().unwrap().clear();
+            sleep_wake_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             update_tray_menu(app, true);
             eprintln!("✓ User chose to continue timer (count sleep time)");
         }
@@ -980,13 +1085,19 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
 
             // Get the sleep start time to stop timer at that exact moment
-            let stop_time = sleep_wake_state.lock().unwrap().sleep_start_time;
+            let stop_time = sleep_wake_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sleep_start_time;
 
             if let Some(_session) = tauri::async_runtime::block_on(async {
                 timesheet.stop_timer_at(stop_time, None).await
             }) {
-                timer_state.lock().unwrap().stop();
-                sleep_wake_state.lock().unwrap().clear();
+                timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+                sleep_wake_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 update_tray_menu(app, false);
                 let _ = app.emit("session-updated", ());
                 eprintln!("✓ User chose to stop timer at sleep time (break)");
@@ -995,39 +1106,77 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             }
         }
         "sleep_worked_other" => {
-            // User worked on something else during sleep
-            // TODO: Show dialog/window to select which issue to backfill the sleep time to
-            eprintln!("🔄 User wants to backfill sleep time to different issue");
-            let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
-            sleep_wake_state.lock().unwrap().clear();
-            update_tray_menu(app, false);
-
-            // For now, just clear the state and let user manually handle it
-            eprintln!("⚠️ Backfill to different issue not yet implemented - clearing state");
-        }
-        "sleep_stop_start_new" => {
-            // Stop current timer and start a new one (no backfill)
+            // User worked on something else during sleep — stop the current timer at the
+            // moment the computer slept, then open the sessions view so they can manually
+            // add the backfill entry for the sleep period.
             let timesheet = app.state::<Arc<TimesheetIntegration>>();
             let timer_state = app.state::<Arc<Mutex<TimerState>>>();
             let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
 
-            // Get the sleep start time to stop timer at that exact moment
-            let stop_time = sleep_wake_state.lock().unwrap().sleep_start_time;
+            let stop_time = sleep_wake_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sleep_start_time;
 
-            // Stop the current timer at sleep time
             if let Some(_session) = tauri::async_runtime::block_on(async {
                 timesheet.stop_timer_at(stop_time, None).await
             }) {
-                timer_state.lock().unwrap().stop();
-                eprintln!("✓ Stopped timer at sleep time");
+                timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+                let _ = app.emit("session-updated", ());
             }
 
-            sleep_wake_state.lock().unwrap().clear();
+            sleep_wake_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             update_tray_menu(app, false);
 
-            // TODO: Show dialog/window to select which issue to start fresh
-            // For now, user can use the Start menu
-            eprintln!("🆕 User wants to start new timer - use Start menu");
+            // Open sessions view so user can add the missing worklog entry
+            let _ = app.emit("open-add-session", ());
+        }
+        "sleep_stop_start_new" => {
+            // Stop current timer at sleep time, then immediately start a fresh timer.
+            let timesheet = app.state::<Arc<TimesheetIntegration>>();
+            let timer_state = app.state::<Arc<Mutex<TimerState>>>();
+            let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
+
+            let stop_time = sleep_wake_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sleep_start_time;
+
+            if let Some(_session) = tauri::async_runtime::block_on(async {
+                timesheet.stop_timer_at(stop_time, None).await
+            }) {
+                timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+                let _ = app.emit("session-updated", ());
+            }
+
+            sleep_wake_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+
+            // Start a new timer immediately (no issue key — user can assign later)
+            if let Err(e) =
+                tauri::async_runtime::block_on(async { timesheet.start_timer(None, None).await })
+            {
+                eprintln!("Failed to start new timer after sleep: {e}");
+            } else {
+                timer_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .start();
+                let _ = app.emit("timer-started", ());
+            }
+
+            update_tray_menu(
+                app,
+                timer_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_running(),
+            );
         }
         "start" => {
             let timesheet = app.state::<Arc<TimesheetIntegration>>();
@@ -1039,7 +1188,10 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             {
                 eprintln!("Failed to start timer: {e}");
             } else {
-                timer_state.lock().unwrap().start();
+                timer_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .start();
                 update_tray_menu(app, true);
                 let _ = app.emit("timer-started", ());
             }
@@ -1051,7 +1203,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             if let Some(_session) =
                 tauri::async_runtime::block_on(async { timesheet.stop_timer(None).await })
             {
-                timer_state.lock().unwrap().stop();
+                timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
                 update_tray_menu(app, false);
                 let _ = app.emit("session-updated", ());
             } else {
@@ -1059,37 +1211,71 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             }
         }
         "refresh" => {
-            let timesheet = app.state::<Arc<TimesheetIntegration>>();
-
-            // Run full sync: fetch, compare, auto-merge
-            eprintln!("🔄 Starting synchronization...");
-            match tauri::async_runtime::block_on(async { timesheet.sync(Some(30)).await }) {
-                Ok(result) => {
-                    if result.added > 0 || result.updated > 0 || result.uploaded > 0 {
-                        eprintln!(
-                            "✓ Sync complete: {} added, {} updated, {} uploaded",
-                            result.added, result.updated, result.uploaded
-                        );
-                    } else {
-                        eprintln!("✓ Everything is in sync");
-                    }
-
-                    if result.conflicts > 0 {
-                        eprintln!(
-                            "⚠️  {} conflicts detected (manual resolution required)",
-                            result.conflicts
-                        );
-                    }
-
-                    if result.deleted_local > 0 || result.deleted_remote > 0 {
-                        eprintln!(
-                            "🗑️  Deletions: {} local, {} remote",
-                            result.deleted_local, result.deleted_remote
-                        );
+            // Open/focus sessions view first
+            if let Some(window) = app.get_webview_window("sessions") {
+                let _ = window.show();
+                let _ = window.set_focus();
+                // Navigate to sessions view
+                let _ = app.emit("navigate", "/sessions");
+            } else {
+                // Create sessions window if it doesn't exist
+                #[cfg(target_os = "macos")]
+                {
+                    use tauri::TitleBarStyle;
+                    if let Ok(window) = WebviewWindowBuilder::new(
+                        app,
+                        "sessions",
+                        WebviewUrl::App("src/index.html#/sessions".into()),
+                    )
+                    .title("Sessions")
+                    .inner_size(1200.0, 900.0)
+                    .title_bar_style(TitleBarStyle::Overlay)
+                    .traffic_light_position(LogicalPosition::new(19.0, 29.0))
+                    .build()
+                    {
+                        let _ = window.set_focus();
                     }
                 }
+            }
+
+            // Refresh is pull-only: it never uploads drafts or deletes Jira worklogs.
+            let timesheet = app.state::<Arc<TimesheetIntegration>>();
+            let _ = app.emit("sync-started", ());
+            match tauri::async_runtime::block_on(async { timesheet.refresh(Some(30)).await }) {
+                Ok(result) => {
+                    if !result.fetch_errors.is_empty() {
+                        eprintln!(
+                            "Refresh completed with {} fetch error(s)",
+                            result.fetch_errors.len()
+                        );
+                        for error in &result.fetch_errors {
+                            eprintln!("Fetch error: {error}");
+                        }
+                    }
+                    eprintln!(
+                        "Refresh complete: {} added, {} updated, {} hidden",
+                        result.added, result.updated, result.hidden_remote_removed
+                    );
+                    let _ = app.emit(
+                        "sync-completed",
+                        serde_json::json!({
+                            "success": true,
+                            "added": result.added,
+                            "updated": result.updated,
+                            "hidden_remote_removed": result.hidden_remote_removed,
+                            "fetch_errors": result.fetch_errors,
+                        }),
+                    );
+                }
                 Err(e) => {
-                    eprintln!("⚠️  Sync failed: {e}");
+                    eprintln!("Refresh failed: {e}");
+                    let _ = app.emit(
+                        "sync-completed",
+                        serde_json::json!({
+                            "success": false,
+                            "error": e.to_string(),
+                        }),
+                    );
                 }
             }
 
@@ -1191,7 +1377,11 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             let timesheet = app.state::<Arc<TimesheetIntegration>>();
             let timer_state = app.state::<Arc<Mutex<TimerState>>>();
 
-            if timer_state.lock().unwrap().is_running() {
+            if timer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_running()
+            {
                 let _ = tauri::async_runtime::block_on(async { timesheet.stop_timer(None).await });
             }
             app.exit(0);
@@ -1202,6 +1392,8 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
 
 #[allow(clippy::too_many_lines)] // Main function contains app setup
 fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init())
@@ -1235,7 +1427,7 @@ fn main() {
                 eprintln!("✓ Restoring active timer from {}", active_timer.start_date);
                 timer_state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .restore_from(active_timer.start_date);
             }
 
@@ -1276,11 +1468,14 @@ fn main() {
                         eprintln!(
                             "💤 Setting sleep wake state: duration={duration}, start={sleep_start}"
                         );
-                        sleep_state_clone.lock().unwrap().set_awaiting_response(
-                            duration.to_string(),
-                            sleep_start.with_timezone(&Utc),
-                            duration_secs,
-                        );
+                        sleep_state_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_awaiting_response(
+                                duration.to_string(),
+                                sleep_start.with_timezone(&Utc),
+                                duration_secs,
+                            );
 
                         // Update menu on a separate thread to avoid runtime conflicts
                         let app_clone = app_for_sleep.clone();
@@ -1350,17 +1545,22 @@ fn main() {
             let timer_state_clone = timer_state.clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                let state = timer_state_clone.lock().unwrap();
+                let state = timer_state_clone.lock().unwrap_or_else(|e| e.into_inner());
                 let time = state.get_elapsed_time();
                 let in_progress = state.is_running();
                 drop(state);
 
-                // Update the tray icon title with current time
+                // Always update the tray title so it reflects live elapsed time
                 if let Some(tray) = app_handle.tray_by_id("main-tray") {
                     let _ = tray.set_title(Some(&time));
                 }
 
-                let _ = app_handle.emit("timer-update", TimerUpdatePayload { time, in_progress });
+                // Only emit the event to the UI when a timer is actually running —
+                // no need to wake the webview every second when nothing is changing.
+                if in_progress {
+                    let _ =
+                        app_handle.emit("timer-update", TimerUpdatePayload { time, in_progress });
+                }
             });
 
             Ok(())
@@ -1379,10 +1579,15 @@ fn main() {
             add_session,
             update_session,
             delete_session,
+            update_session_tags,
+            refresh_from_jira,
+            refresh_all_from_jira,
+            push_drafts,
+            get_hidden_sessions,
+            restore_session,
+            link_draft,
             assign_issue_to_session,
             get_all_jira_issues,
-            sync_to_jira,
-            sync_from_jira,
             get_jira_config,
             save_jira_config,
             test_jira_connection,
@@ -1390,6 +1595,8 @@ fn main() {
             start_oauth_flow,
             exchange_oauth_code,
             get_oauth_user_info,
+            // Connection health
+            verify_jira_connection,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

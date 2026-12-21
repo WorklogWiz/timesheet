@@ -146,13 +146,35 @@ impl WorklogStorage for SqliteStorage {
             Self::apply_options(&conn, &opts)?;
         }
 
-        // Initialize or migrate the database schema
+        // Initialize or migrate the database schema.
+        // For file-backed legacy v1 databases, create a backup before migrating.
         {
             let mut conn = connection.lock().map_err(|e| {
                 WorklogError::StorageError(format!("Failed to lock connection: {e}"))
             })?;
-            crate::migrations::initialize_or_migrate(&mut conn)
-                .map_err(|e| WorklogError::StorageError(format!("Migration failed: {e}")))?;
+            let is_file = path.to_str() != Some(":memory:");
+            let backup_path = if is_file {
+                let version = crate::migrations::schema_version(&conn)?;
+                if version == 1 {
+                    crate::migrations::create_backup(&path)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Err(e) = crate::migrations::initialize_or_migrate(&mut conn) {
+                let message = match backup_path {
+                    Some(backup) => {
+                        format!(
+                            "Migration failed: {e}. Backup saved at {}",
+                            backup.display()
+                        )
+                    }
+                    None => format!("Migration failed: {e}"),
+                };
+                return Err(WorklogError::StorageError(message));
+            }
         }
 
         Ok(Self { connection })

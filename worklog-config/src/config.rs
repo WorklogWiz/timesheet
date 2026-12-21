@@ -90,6 +90,39 @@ impl IssueTrackerConfiguration {
     pub fn get_token(&self) -> Option<&str> {
         self.config.get("token").map(String::as_str)
     }
+
+    /// Parse a comma-separated list of Jira project keys.
+    #[must_use]
+    pub fn parse_projects(raw: &str) -> Vec<String> {
+        let mut projects = Vec::new();
+        for part in raw.split(',') {
+            let key = part.trim().to_uppercase();
+            if !key.is_empty() && !projects.contains(&key) {
+                projects.push(key);
+            }
+        }
+        projects
+    }
+
+    /// Get the configured Jira project keys (empty means all projects).
+    #[must_use]
+    pub fn get_projects(&self) -> Vec<String> {
+        self.config
+            .get("projects")
+            .map(|raw| Self::parse_projects(raw))
+            .unwrap_or_default()
+    }
+
+    /// Set the configured Jira project keys (empty list removes the filter).
+    pub fn set_projects(&mut self, projects: &[String]) {
+        let cleaned = Self::parse_projects(&projects.join(","));
+        if cleaned.is_empty() {
+            self.config.remove("projects");
+        } else {
+            self.config
+                .insert("projects".to_string(), cleaned.join(","));
+        }
+    }
 }
 
 // Legacy types for backward compatibility (will be removed in future version)
@@ -371,7 +404,7 @@ fn migrate_token_into_keychain(app_config: &mut AppConfiguration) {
             }
             #[allow(unused_variables)]
             Err(error) => {
-                panic!("Unable to store the access token into the MacOS keychain {error}");
+                log::error!("Unable to store the access token into the macOS keychain: {error}. Token will remain in config file.");
             }
         }
         // Replace token in config file with placeholder

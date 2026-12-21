@@ -1,4 +1,5 @@
-//! Add command - adds worklogs directly to Jira (and optionally saves locally)
+//! Add command - saves worklogs as local drafts, then uploads them to Jira
+//! unless `--offline` is given. A failed upload leaves the draft in place.
 
 use chrono::{DateTime, Datelike, Local, Weekday};
 use log::info;
@@ -12,9 +13,10 @@ pub struct AddOptions {
     pub issue_key: String,
     pub started: Option<DateTime<Local>>,
     pub comment: Option<String>,
+    pub offline: bool,
 }
 
-/// Execute add command - adds worklogs directly to Jira
+/// Execute add command - saves drafts locally, uploading them unless offline
 pub async fn execute(
     services: &Services,
     options: AddOptions,
@@ -31,15 +33,29 @@ pub async fn execute(
     let mut added_entries = Vec::new();
 
     for entry in entries {
-        // Add and sync using the service
-        let saved_entry = services.worklog.add_and_sync(&entry).await?;
-
-        info!(
-            "Added worklog: {} - {} - {}",
-            options.issue_key,
-            crate::date_utils::seconds_to_hour_and_min(entry.time_spent_seconds.unwrap_or(0)),
-            entry.comment.as_deref().unwrap_or("")
-        );
+        let saved_entry = if options.offline {
+            // Add locally only (no sync to Jira)
+            let id = services.worklog.add_entry(&entry).await?;
+            let mut local_entry = entry.clone();
+            local_entry.id = Some(id);
+            info!(
+                "Added worklog locally (offline): {} - {} - {}",
+                options.issue_key,
+                crate::date_utils::seconds_to_hour_and_min(entry.time_spent_seconds.unwrap_or(0)),
+                entry.comment.as_deref().unwrap_or("")
+            );
+            local_entry
+        } else {
+            // Add and sync using the service
+            let synced_entry = services.worklog.add_and_sync(&entry).await?;
+            info!(
+                "Added worklog: {} - {} - {}",
+                options.issue_key,
+                crate::date_utils::seconds_to_hour_and_min(entry.time_spent_seconds.unwrap_or(0)),
+                entry.comment.as_deref().unwrap_or("")
+            );
+            synced_entry
+        };
 
         added_entries.push(saved_entry);
     }
