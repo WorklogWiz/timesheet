@@ -1544,8 +1544,7 @@ fn main() {
 
             // Create tray icon with template mode for macOS (auto light/dark mode)
             let _tray_icon = TrayIconBuilder::with_id("main-tray")
-                .icon(icon)
-                .icon_as_template(true) // Mark as template for automatic color inversion
+                .icon_templated(icon) // Template icon for automatic light/dark inversion
                 .title("00:00:00") // Initial time display
                 .tooltip("Timesheet")
                 .menu(&tray_menu)
