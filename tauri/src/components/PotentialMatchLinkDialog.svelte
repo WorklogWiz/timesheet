@@ -1,12 +1,26 @@
 <script lang="ts">
+  import { createBubbler, stopPropagation } from 'svelte/legacy';
+
+  const bubble = createBubbler();
   import type { LinkDiff, PotentialMatch } from '../lib/types';
 
-  export let match: PotentialMatch | null = null;
-  export let diffs: LinkDiff[] = [];
-  export let linking = false;
-  export let error: string | null = null;
-  export let onConfirm: () => void;
-  export let onCancel: () => void;
+  interface Props {
+    match?: PotentialMatch | null;
+    diffs?: LinkDiff[];
+    linking?: boolean;
+    error?: string | null;
+    onConfirm: () => void;
+    onCancel: () => void;
+  }
+
+  let {
+    match = null,
+    diffs = [],
+    linking = false,
+    error = null,
+    onConfirm,
+    onCancel
+  }: Props = $props();
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape' && !linking) {
@@ -16,19 +30,19 @@
 </script>
 
 {#if match}
-  <div class="modal-overlay" role="presentation" on:click={() => !linking && onCancel()} on:keydown={handleKeydown}>
+  <div class="modal-overlay" role="presentation" onclick={() => !linking && onCancel()} onkeydown={handleKeydown}>
     <div
       class="modal"
       role="dialog"
       aria-modal="true"
       aria-labelledby="link-confirm-title"
       tabindex="-1"
-      on:click|stopPropagation
-      on:keydown|stopPropagation
+      onclick={stopPropagation(bubble('click'))}
+      onkeydown={stopPropagation(bubble('keydown'))}
     >
       <div class="modal-header">
         <h2 id="link-confirm-title">Confirm Link</h2>
-        <button class="close-btn" on:click={onCancel} disabled={linking}>✕</button>
+        <button class="close-btn" onclick={onCancel} disabled={linking}>✕</button>
       </div>
 
       <div class="modal-body">
@@ -58,8 +72,8 @@
       </div>
 
       <div class="modal-footer">
-        <button class="btn variant-ghost-surface" on:click={onCancel} disabled={linking}>Cancel</button>
-        <button class="btn variant-filled-primary" on:click={onConfirm} disabled={linking}>
+        <button class="btn variant-ghost-surface" onclick={onCancel} disabled={linking}>Cancel</button>
+        <button class="btn variant-filled-primary" onclick={onConfirm} disabled={linking}>
           {linking ? 'Linking…' : 'Link anyway'}
         </button>
       </div>

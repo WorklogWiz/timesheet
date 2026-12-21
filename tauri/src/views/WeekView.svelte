@@ -1,30 +1,32 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api } from '../lib/api';
   import { preferences } from '../lib/stores';
   import type { TaskSession } from '../lib/types';
   import IssueSelector from '../components/IssueSelector.svelte';
-  import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { emit, listen } from '@tauri-apps/api/event';
 
-  let sessions: TaskSession[] = [];
+  let sessions: TaskSession[] = $state([]);
   let activeTimer: TaskSession | null = null;
-  let currentWeekStart = getWeekStart(new Date());
-  let loading = true;
-  let currentTime = new Date();
+  let currentWeekStart = $state(getWeekStart(new Date()));
+  let loading = $state(true);
+  let currentTime = $state(new Date());
+  let calendarContainer: HTMLDivElement | null = $state(null);
   const hours = Array.from({ length: 24 }, (_, i) => i);
   let savedScrollPosition = 0; // Store scroll position when navigating weeks
+  let pendingScroll: 'working-hours' | 'restore' | null = 'working-hours';
 
   // Inline editing state
-  let editingSessionId: string | null = null;
-  let editingField: string | null = null;
-  let editingValue = '';
-  let editingStartTime = '';
-  let editingEndTime = '';
-  let showIssueSelector = false;
+  let editingSessionId: string | null = $state(null);
+  let editingField: string | null = $state(null);
+  let editingValue = $state('');
+  let editingStartTime = $state('');
+  let editingEndTime = $state('');
+  let showIssueSelector = $state(false);
   let currentEditingSession: TaskSession | null = null;
 
   // Get time format preference from store
-  let use24Hour = false;
+  let use24Hour = $state(false);
   preferences.subscribe(prefs => {
     use24Hour = prefs.use24HourFormat;
   });
@@ -103,51 +105,40 @@
     }).format(date);
   }
 
-  function previousWeek() {
-    // Save current scroll position
-    const container = document.querySelector('.calendar-container');
-    if (container) {
-      savedScrollPosition = container.scrollTop;
+  function shiftWeek(days: number) {
+    if (calendarContainer) {
+      savedScrollPosition = calendarContainer.scrollTop;
     }
-    currentWeekStart = new Date(currentWeekStart.setDate(currentWeekStart.getDate() - 7));
-    loadSessions();
-    // Restore scroll position after a brief delay
-    setTimeout(() => restoreScrollPosition(), 50);
+    pendingScroll = 'restore';
+    const next = new Date(currentWeekStart);
+    next.setDate(next.getDate() + days);
+    currentWeekStart = next;
+    void loadSessions();
+  }
+
+  function previousWeek() {
+    shiftWeek(-7);
   }
 
   function nextWeek() {
-    // Save current scroll position
-    const container = document.querySelector('.calendar-container');
-    if (container) {
-      savedScrollPosition = container.scrollTop;
-    }
-    currentWeekStart = new Date(currentWeekStart.setDate(currentWeekStart.getDate() + 7));
-    loadSessions();
-    // Restore scroll position after a brief delay
-    setTimeout(() => restoreScrollPosition(), 50);
+    shiftWeek(7);
   }
 
   function goToToday() {
+    pendingScroll = 'working-hours';
     currentWeekStart = getWeekStart(new Date());
-    loadSessions();
-    // Reset to default scroll when going to today
-    setTimeout(() => scrollToWorkingHours(), 50);
+    void loadSessions();
   }
 
-  function restoreScrollPosition() {
-    const container = document.querySelector('.calendar-container');
-    if (container && savedScrollPosition > 0) {
-      container.scrollTop = savedScrollPosition;
+  function applyPendingScroll() {
+    if (!calendarContainer) return;
+    if (pendingScroll === 'restore' && savedScrollPosition > 0) {
+      calendarContainer.scrollTop = savedScrollPosition;
+    } else if (pendingScroll === 'working-hours') {
+      // Default to 7:00 AM (working hours start); each hour is 60px.
+      calendarContainer.scrollTop = 7 * 60;
     }
-  }
-
-  function scrollToWorkingHours() {
-    const container = document.querySelector('.calendar-container');
-    if (container) {
-      // Default to 7:00 AM (working hours start)
-      // Each hour is 60px, so 7 AM is at 7 * 60 = 420px
-      container.scrollTop = 7 * 60;
-    }
+    pendingScroll = null;
   }
 
   function getWeekTitle(): string {
@@ -384,7 +375,11 @@
   }
 
   async function loadSessions() {
-    loading = true;
+    // Only show the loading placeholder for the initial load. Refreshes keep
+    // the calendar mounted so its scroll position is preserved.
+    const initialLoad = calendarContainer === null;
+    if (initialLoad) loading = true;
+    const previousScroll = calendarContainer ? calendarContainer.scrollTop : null;
     try {
       const allSessions = await api.getAllSessions();
       activeTimer = await api.getActiveTimer();
@@ -401,31 +396,46 @@
       console.error('Failed to load sessions:', error);
     } finally {
       loading = false;
+      await tick();
+      if (pendingScroll !== null) {
+        applyPendingScroll();
+      } else if (previousScroll !== null && calendarContainer) {
+        calendarContainer.scrollTop = previousScroll;
+      }
     }
   }
 
-  onMount(async () => {
-    loadSessions();
+  onMount(() => {
+    let destroyed = false;
+    const cleanups: Array<() => void> = [];
+    const register = (promise: Promise<() => void>) => {
+      promise
+        .then((unlisten) => {
+          if (destroyed) {
+            unlisten();
+          } else {
+            cleanups.push(unlisten);
+          }
+        })
+        .catch((error) => console.error('Failed to listen for event:', error));
+    };
 
     // Listen for refresh and session-updated events
-    const unlistenRefresh = await listen('refresh-data', () => {
+    register(listen('refresh-data', () => {
       loadSessions();
-    });
+    }));
 
-    const unlistenUpdate = await listen('session-updated', () => {
+    register(listen('session-updated', () => {
       console.log('WeekView received session-updated event');
       loadSessions();
-    });
+    }));
 
-    const unlistenTimerStarted = await listen('timer-started', () => {
+    register(listen('timer-started', () => {
       console.log('WeekView received timer-started event');
       loadSessions();
-    });
+    }));
 
-    // Scroll to working hours (7:00 AM - 7:00 PM)
-    setTimeout(() => {
-      scrollToWorkingHours();
-    }, 100); // Small delay to ensure DOM is ready
+    void loadSessions();
 
     // Update current time every minute
     const interval = setInterval(() => {
@@ -433,10 +443,10 @@
     }, 60000);
 
     return () => {
+      destroyed = true;
       clearInterval(interval);
-      unlistenRefresh();
-      unlistenUpdate();
-      unlistenTimerStarted();
+      for (const cleanup of cleanups) cleanup();
+      cleanups.length = 0;
     };
   });
 </script>
@@ -450,14 +460,14 @@
       {/if}
     </div>
     <div class="drag-spacer" data-tauri-drag-region></div>
-    <button class="btn btn-sm variant-filled today-button" on:click={goToToday}>Today</button>
+    <button class="btn btn-sm variant-filled today-button" onclick={goToToday}>Today</button>
     <div class="button-group">
-      <button class="btn btn-sm variant-filled icon-button" on:click={previousWeek} title="Previous Week">
+      <button class="btn btn-sm variant-filled icon-button" onclick={previousWeek} title="Previous Week">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="15 18 9 12 15 6"></polyline>
         </svg>
       </button>
-      <button class="btn btn-sm variant-filled icon-button" on:click={nextWeek} title="Next Week">
+      <button class="btn btn-sm variant-filled icon-button" onclick={nextWeek} title="Next Week">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="9 18 15 12 9 6"></polyline>
         </svg>
@@ -468,7 +478,7 @@
   {#if loading}
     <div class="loading">Loading...</div>
   {:else}
-    <div class="calendar-container">
+    <div class="calendar-container" bind:this={calendarContainer}>
       <div class="calendar-grid">
         <!-- Time labels column -->
         <div class="time-column">
@@ -485,16 +495,16 @@
 
         <!-- Day columns -->
         {#each Array(7) as _, dayIndex}
-          {@const dayDate = new Date(currentWeekStart.getTime() + dayIndex * 24 * 60 * 60 * 1000)}
-          {@const daySessions = sessions.filter(s => {
+          {const dayDate = $derived(new Date(currentWeekStart.getTime() + dayIndex * 24 * 60 * 60 * 1000))}
+          {const daySessions = $derived(sessions.filter(s => {
             const sessionDate = new Date(s.start_date);
             return sessionDate.toDateString() === dayDate.toDateString();
-          })}
+          }))}
 
           <div class="day-column">
-            <div class="day-header" class:today={isToday(dayDate)}>
+            <div class={{ 'day-header': true, today: isToday(dayDate) }}>
               <div class="day-name">{dayDate.toLocaleDateString(undefined, { weekday: 'short' })}</div>
-              <div class="day-date" class:today-date={isToday(dayDate)}>{dayDate.getDate()}</div>
+              <div class={{ 'day-date': true, 'today-date': isToday(dayDate) }}>{dayDate.getDate()}</div>
             </div>
 
             <div class="day-content">
@@ -513,22 +523,20 @@
               <!-- Sessions -->
               <div class="sessions-container">
                 {#each daySessions as session}
-                  {@const pos = getSessionPosition(session)}
+                  {const pos = $derived(getSessionPosition(session))}
                   <div
-                    class="session-block"
-                    class:in-progress={session.in_progress}
-                    class:editing={editingSessionId === session.id}
+                    class={{ 'session-block': true, 'in-progress': session.in_progress, editing: editingSessionId === session.id }}
                     style="top: {pos.top}; height: {pos.height}"
                   >
                     <div class="session-content">
                       <div class="session-tags">
                         {#if session.issue_key}
-                          {@const colors = getTagColor(session.issue_key)}
+                          {const colors = $derived(getTagColor(session.issue_key))}
                           <span
                             class="session-tag editable"
                             style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow}; cursor: pointer;"
-                            on:click={() => startEditingIssueKey(session)}
-                            on:keydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
+                            onclick={() => startEditingIssueKey(session)}
+                            onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
                             role="button"
                             tabindex="0"
                           >
@@ -537,8 +545,8 @@
                         {:else}
                           <span
                             class="session-tag no-issue-tag"
-                            on:click={() => startEditingIssueKey(session)}
-                            on:keydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
+                            onclick={() => startEditingIssueKey(session)}
+                            onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
                             role="button"
                             tabindex="0"
                           >
@@ -546,7 +554,7 @@
                           </span>
                         {/if}
                         {#each session.time_codes as tc}
-                          {@const colors = getTagColor(tc.name)}
+                          {const colors = $derived(getTagColor(tc.name))}
                           <span
                             class="session-tag"
                             style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow};"
@@ -562,8 +570,8 @@
                           <input
                             type="text"
                             bind:value={editingStartTime}
-                            on:blur={() => saveTime(session.id, session)}
-                            on:keydown={(e) => handleKeyDown(e, session.id, 'time', session)}
+                            onblur={() => saveTime(session.id, session)}
+                            onkeydown={(e) => handleKeyDown(e, session.id, 'time', session)}
                             class="time-input-inline"
                             placeholder="HH:MM"
                             pattern="[0-2][0-9]:[0-5][0-9]"
@@ -572,8 +580,8 @@
                           <input
                             type="text"
                             bind:value={editingEndTime}
-                            on:blur={() => saveTime(session.id, session)}
-                            on:keydown={(e) => handleKeyDown(e, session.id, 'time', session)}
+                            onblur={() => saveTime(session.id, session)}
+                            onkeydown={(e) => handleKeyDown(e, session.id, 'time', session)}
                             class="time-input-inline"
                             placeholder="HH:MM"
                             pattern="[0-2][0-9]:[0-5][0-9]"
@@ -582,8 +590,8 @@
                       {:else}
                         <div
                           class="session-time editable"
-                          on:click={() => startEditingTime(session.id, session)}
-                          on:keydown={(e) => e.key === 'Enter' && startEditingTime(session.id, session)}
+                          onclick={() => startEditingTime(session.id, session)}
+                          onkeydown={(e) => e.key === 'Enter' && startEditingTime(session.id, session)}
                           role="button"
                           tabindex="0"
                         >
@@ -599,16 +607,16 @@
                         <input
                           type="text"
                           bind:value={editingValue}
-                          on:blur={() => saveComment(session.id, session)}
-                          on:keydown={(e) => handleKeyDown(e, session.id, 'comment', session)}
+                          onblur={() => saveComment(session.id, session)}
+                          onkeydown={(e) => handleKeyDown(e, session.id, 'comment', session)}
                           class="comment-input-inline"
                           placeholder="Add comment..."
                         />
                       {:else}
                         <div
                           class="session-comment editable"
-                          on:click={() => startEditingComment(session.id, session.comment || '')}
-                          on:keydown={(e) => e.key === 'Enter' && startEditingComment(session.id, session.comment || '')}
+                          onclick={() => startEditingComment(session.id, session.comment || '')}
+                          onkeydown={(e) => e.key === 'Enter' && startEditingComment(session.id, session.comment || '')}
                           role="button"
                           tabindex="0"
                         >
