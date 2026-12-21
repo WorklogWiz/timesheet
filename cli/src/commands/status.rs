@@ -99,7 +99,7 @@ pub async fn execute(status: Status) -> Result<(), WorklogError> {
 }
 
 fn issue_and_entry_report(entries: &[WorklogEntry]) {
-    println!("{:8} {:22} {:10} Comment", "Issue", "Started", "Time spent",);
+    println!("{:8} {:22} {:10} Comment", "Issue", "Started", "Time spent");
 
     let mut sorted_entries: Vec<&WorklogEntry> = entries.iter().collect();
     sorted_entries.sort_by(|a, b| {

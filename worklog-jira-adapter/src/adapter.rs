@@ -125,8 +125,7 @@ impl IssueTrackerClient for JiraAdapter {
 
         let projects = config
             .get("projects")
-            .map(|raw| parse_project_keys(raw))
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |raw| parse_project_keys(raw));
 
         Ok(Self {
             client: Arc::new(client),
@@ -415,7 +414,9 @@ fn parse_project_keys(raw: &str) -> Vec<String> {
 fn recently_worked_issues_jql(projects: &[String]) -> String {
     let mut jql = "worklogAuthor = currentUser()".to_string();
     if !projects.is_empty() {
-        jql.push_str(&format!(" AND project in ({})", projects.join(", ")));
+        jql.push_str(" AND project in (");
+        jql.push_str(&projects.join(", "));
+        jql.push(')');
     }
     jql.push_str(" ORDER BY updated DESC");
     jql

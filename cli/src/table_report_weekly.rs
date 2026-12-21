@@ -13,7 +13,7 @@ pub fn table_report_weekly(worklog_entries: &[WorklogEntry]) {
         eprintln!("No worklog entries to create report from!");
         return;
     }
-    debug!("table_report() :- {:?}", &worklog_entries);
+    debug!("table_report() :- {worklog_entries:?}");
 
     // Group by issue key (convert to IssueKey for display)
     let mut daily_totals_by_issue: BTreeMap<String, BTreeMap<NaiveDate, i32>> = BTreeMap::new();

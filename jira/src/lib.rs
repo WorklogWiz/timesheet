@@ -998,7 +998,7 @@ impl Jira {
     ///     - Deserialization errors if the response from the Jira API does not match the expected `Worklog` structure.
     /// - Any other errors that may occur during internal processing, encapsulated as a `JiraError`.
     pub async fn delete_worklog(&self, issue_id: String, worklog_id: String) -> Result<()> {
-        let url = format!("/issue/{}/worklog/{}", &issue_id, &worklog_id);
+        let url = format!("/issue/{issue_id}/worklog/{worklog_id}");
         let _ = self.delete::<Option<Worklog>>(&url).await?;
         Ok(())
     }

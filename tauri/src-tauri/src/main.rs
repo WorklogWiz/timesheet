@@ -135,7 +135,7 @@ async fn start_timer(
     // Update UI timer state
     timer_state
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .start();
 
     // Update tray icon
@@ -171,7 +171,10 @@ async fn stop_timer(
         .ok_or_else(|| "No active timer".to_string())?;
 
     // Update UI timer state
-    timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+    timer_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stop();
 
     // Update tray icon
     update_tray_menu(&app, false);
@@ -194,7 +197,10 @@ async fn handle_sleep_stop(
         .await
     {
         Some(session) => {
-            timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+            timer_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stop();
             update_tray_menu(&app, false);
             let _ = app.emit("session-updated", ());
             Ok(Some(session))
@@ -251,7 +257,7 @@ async fn test_sleep_notification(app: AppHandle) -> Result<(), String> {
 fn get_current_time(timer_state: tauri::State<Arc<Mutex<TimerState>>>) -> String {
     timer_state
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_elapsed_time()
 }
 
@@ -260,7 +266,7 @@ fn get_current_time(timer_state: tauri::State<Arc<Mutex<TimerState>>>) -> String
 fn is_in_progress(timer_state: tauri::State<Arc<Mutex<TimerState>>>) -> bool {
     timer_state
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_running()
 }
 
@@ -563,14 +569,10 @@ async fn save_jira_config(config: JiraConfig) -> Result<(), String> {
     // Load existing config or create default. Preserve existing issue tracker
     // settings (notably the real token when the UI sends the "***" placeholder).
     let existing = config::load_with_keychain_lookup().ok();
-    let storage = existing
-        .as_ref()
-        .map(|cfg| cfg.storage.clone())
-        .unwrap_or_default();
+    let storage = existing.as_ref().map_or_default(|cfg| cfg.storage.clone());
     let mut tracker_config = existing
         .as_ref()
-        .map(|cfg| cfg.issue_tracker.config.clone())
-        .unwrap_or_default();
+        .map_or_default(|cfg| cfg.issue_tracker.config.clone());
 
     let url = config
         .url
@@ -846,31 +848,31 @@ fn create_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, Box<dyn std::er
 
     // Check if there's an active timer using the TimerState (no async needed)
     let timer_state = app.try_state::<Arc<Mutex<TimerState>>>();
-    let has_active_timer = timer_state
-        .as_ref()
-        .is_some_and(|state| state.lock().unwrap_or_else(|e| e.into_inner()).is_running());
+    let has_active_timer = timer_state.as_ref().is_some_and(|state| {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_running()
+    });
 
     // Check if we're awaiting a sleep wake response
     let sleep_wake_state = app.try_state::<Arc<Mutex<SleepWakeState>>>();
     let awaiting_response = sleep_wake_state.as_ref().is_some_and(|state| {
         state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .awaiting_response
     });
 
     if awaiting_response {
         // Show sleep wake response options
-        let sleep_duration = sleep_wake_state
-            .as_ref()
-            .map(|state| {
-                state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .sleep_duration
-                    .clone()
-            })
-            .unwrap_or_default();
+        let sleep_duration = sleep_wake_state.as_ref().map_or_default(|state| {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sleep_duration
+                .clone()
+        });
 
         let title = MenuItem::with_id(
             app,
@@ -1059,7 +1061,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             println!("Started timer for issue: {issue_key_owned}");
             timer_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .start();
             update_tray_menu(app, true);
             let _ = app.emit("timer-started", ());
@@ -1073,7 +1075,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
             sleep_wake_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
             update_tray_menu(app, true);
             eprintln!("✓ User chose to continue timer (count sleep time)");
@@ -1087,16 +1089,19 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             // Get the sleep start time to stop timer at that exact moment
             let stop_time = sleep_wake_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .sleep_start_time;
 
             if let Some(_session) = tauri::async_runtime::block_on(async {
                 timesheet.stop_timer_at(stop_time, None).await
             }) {
-                timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+                timer_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stop();
                 sleep_wake_state
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
                 update_tray_menu(app, false);
                 let _ = app.emit("session-updated", ());
@@ -1115,19 +1120,22 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
 
             let stop_time = sleep_wake_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .sleep_start_time;
 
             if let Some(_session) = tauri::async_runtime::block_on(async {
                 timesheet.stop_timer_at(stop_time, None).await
             }) {
-                timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+                timer_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stop();
                 let _ = app.emit("session-updated", ());
             }
 
             sleep_wake_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
             update_tray_menu(app, false);
 
@@ -1142,19 +1150,22 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
 
             let stop_time = sleep_wake_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .sleep_start_time;
 
             if let Some(_session) = tauri::async_runtime::block_on(async {
                 timesheet.stop_timer_at(stop_time, None).await
             }) {
-                timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+                timer_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stop();
                 let _ = app.emit("session-updated", ());
             }
 
             sleep_wake_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
 
             // Start a new timer immediately (no issue key — user can assign later)
@@ -1165,7 +1176,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             } else {
                 timer_state
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .start();
                 let _ = app.emit("timer-started", ());
             }
@@ -1174,7 +1185,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
                 app,
                 timer_state
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .is_running(),
             );
         }
@@ -1190,7 +1201,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             } else {
                 timer_state
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .start();
                 update_tray_menu(app, true);
                 let _ = app.emit("timer-started", ());
@@ -1203,7 +1214,10 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             if let Some(_session) =
                 tauri::async_runtime::block_on(async { timesheet.stop_timer(None).await })
             {
-                timer_state.lock().unwrap_or_else(|e| e.into_inner()).stop();
+                timer_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stop();
                 update_tray_menu(app, false);
                 let _ = app.emit("session-updated", ());
             } else {
@@ -1379,7 +1393,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
 
             if timer_state
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_running()
             {
                 let _ = tauri::async_runtime::block_on(async { timesheet.stop_timer(None).await });
@@ -1427,7 +1441,7 @@ fn main() {
                 eprintln!("✓ Restoring active timer from {}", active_timer.start_date);
                 timer_state
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .restore_from(active_timer.start_date);
             }
 
@@ -1470,7 +1484,7 @@ fn main() {
                         );
                         sleep_state_clone
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .set_awaiting_response(
                                 duration.to_string(),
                                 sleep_start.with_timezone(&Utc),
@@ -1545,7 +1559,9 @@ fn main() {
             let timer_state_clone = timer_state.clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                let state = timer_state_clone.lock().unwrap_or_else(|e| e.into_inner());
+                let state = timer_state_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let time = state.get_elapsed_time();
                 let in_progress = state.is_running();
                 drop(state);

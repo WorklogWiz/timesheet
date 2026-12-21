@@ -170,7 +170,7 @@ fn configure_logging(opts: &Opts) {
     tmp_dir.push("timesheet.log");
 
     if opts.verbosity.is_some() {
-        println!("Logging to {}", &tmp_dir.to_string_lossy());
+        println!("Logging to {}", tmp_dir.to_string_lossy());
     }
 
     let mut env_builder = Env::default();

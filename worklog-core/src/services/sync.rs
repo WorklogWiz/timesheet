@@ -90,7 +90,7 @@ impl SyncService {
     /// Propagates local repository errors.
     pub async fn refresh_all(&self) -> WorklogResult<RefreshResult> {
         let since = DateTime::<Utc>::from_timestamp(0, 0)
-            .expect("unix epoch is valid")
+            .ok_or_else(|| WorklogError::ValidationError("Invalid epoch".to_string()))?
             .with_timezone(&Local);
         self.refresh_since(since).await
     }

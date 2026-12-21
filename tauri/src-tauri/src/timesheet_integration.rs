@@ -188,8 +188,7 @@ impl TimesheetIntegration {
         use std::collections::HashSet;
 
         let configured_projects = worklog_config::config::load_with_keychain_lookup()
-            .map(|cfg| cfg.issue_tracker.get_projects())
-            .unwrap_or_default();
+            .map_or_default(|cfg| cfg.issue_tracker.get_projects());
 
         // Get all cached issues using new IssueService
         let local_issues = self.services.issue.get_all_issues().await?;

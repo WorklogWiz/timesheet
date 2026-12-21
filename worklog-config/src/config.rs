@@ -109,8 +109,7 @@ impl IssueTrackerConfiguration {
     pub fn get_projects(&self) -> Vec<String> {
         self.config
             .get("projects")
-            .map(|raw| Self::parse_projects(raw))
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |raw| Self::parse_projects(raw))
     }
 
     /// Set the configured Jira project keys (empty list removes the filter).
