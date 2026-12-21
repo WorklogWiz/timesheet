@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { createBubbler, stopPropagation } from 'svelte/legacy';
+
+  const bubble = createBubbler();
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
   import { preferences } from '../lib/stores';
@@ -7,22 +10,22 @@
   import PotentialMatchLinkDialog from '../components/PotentialMatchLinkDialog.svelte';
   import { emit, listen } from '@tauri-apps/api/event';
 
-  let sessions: TaskSession[] = [];
+  let sessions: TaskSession[] = $state([]);
   let activeTimer: TaskSession | null = null;
-  let loading = true;  // Initial load (shows loading message)
-  let refreshing = false;  // Background refresh (shows spinner in footer)
-  let error: string | null = null;
-  let actionError: string | null = null;
-  let actionWarning: string | null = null;
+  let loading = $state(true);  // Initial load (shows loading message)
+  let refreshing = $state(false);  // Background refresh (shows spinner in footer)
+  let error: string | null = $state(null);
+  let actionError: string | null = $state(null);
+  let actionWarning: string | null = $state(null);
 
   // Sync status
-  let syncing = false;
-  let syncResult: { success: boolean; error?: string; message?: string } | null = null;
+  let syncing = $state(false);
+  let syncResult: { success: boolean; error?: string; message?: string } | null = $state(null);
   let syncResultTimeout: ReturnType<typeof setTimeout> | null = null;
-  let syncError: string | null = null;
-  let selectedIds = new Set<string>();
+  let syncError: string | null = $state(null);
+  let selectedIds = $state(new Set<string>());
   let editingIssueKey: string | null = null;
-  let showIssueSelector = false;
+  let showIssueSelector = $state(false);
   let currentEditingSessionId: string | null = null;
 
   // Sync panel state (mirror/draft model)
@@ -33,36 +36,36 @@
     { days: 365, label: '1 year', short: '1y' },
     { days: null, label: 'All time', short: 'All' },
   ];
-  let showSyncPanel = false;
-  let showSyncOptions = false;
-  let syncRangeIndex = 0; // default: last 30 days
-  let alsoUploadDrafts = false;
+  let showSyncPanel = $state(false);
+  let showSyncOptions = $state(false);
+  let syncRangeIndex = $state(0); // default: last 30 days
+  let alsoUploadDrafts = $state(false);
   let syncPhase: 'idle' | 'download' | 'upload' = 'idle';
-  let refreshResult: RefreshResult | null = null;
-  let pushResult: PushResult | null = null;
-  let refreshError: string | null = null;
-  let pushError: string | null = null;
-  let linkingId: string | null = null; // local_id being linked
-  let linkError: string | null = null;
-  let confirmLink: { match: PotentialMatch; diffs: LinkDiff[] } | null = null;
+  let refreshResult: RefreshResult | null = $state(null);
+  let pushResult: PushResult | null = $state(null);
+  let refreshError: string | null = $state(null);
+  let pushError: string | null = $state(null);
+  let linkingId: string | null = $state(null); // local_id being linked
+  let linkError: string | null = $state(null);
+  let confirmLink: { match: PotentialMatch; diffs: LinkDiff[] } | null = $state(null);
 
   // Hidden sessions state
-  let showHidden = false;
-  let hiddenSessions: TaskSession[] = [];
-  let loadingHidden = false;
-  let hiddenError: string | null = null;
-  let restoringId: string | null = null;
+  let showHidden = $state(false);
+  let hiddenSessions: TaskSession[] = $state([]);
+  let loadingHidden = $state(false);
+  let hiddenError: string | null = $state(null);
+  let restoringId: string | null = $state(null);
 
   // Inline editing state
-  let editingCell: { sessionId: string; field: string } | null = null;
-  let editingValue = '';
-  let editingDate = '';
-  let editingTime = '';
+  let editingCell: { sessionId: string; field: string } | null = $state(null);
+  let editingValue = $state('');
+  let editingDate = $state('');
+  let editingTime = $state('');
   let editingOriginalDate = '';
   let editingOriginalTime = '';
 
   // Week grouping state
-  let expandedWeeks = new Set<string>();
+  let expandedWeeks = $state(new Set<string>());
 
   interface WeekGroup {
     weekKey: string;
@@ -72,17 +75,17 @@
   }
 
   // Add/Edit modal state
-  let showEditModal = false;
-  let editingSession: TaskSession | null = null;
-  let editError: string | null = null;
-  let editForm = {
+  let showEditModal = $state(false);
+  let editingSession: TaskSession | null = $state(null);
+  let editError: string | null = $state(null);
+  let editForm = $state({
     startDate: '',
     startTime: '',
     endDate: '',
     endTime: '',
     issueKey: '',
     comment: ''
-  };
+  });
   let editOriginal = {
     startDate: '',
     startTime: '',
@@ -91,14 +94,14 @@
   };
 
   // Delete confirmation modal state
-  let showDeleteConfirmation = false;
-  let sessionsToDelete: string[] = [];
-  let deleteStep: 'choice' | 'confirm-jira' = 'choice';
-  let deleteError: string | null = null;
-  let deleting = false;
+  let showDeleteConfirmation = $state(false);
+  let sessionsToDelete: string[] = $state([]);
+  let deleteStep: 'choice' | 'confirm-jira' = $state('choice');
+  let deleteError: string | null = $state(null);
+  let deleting = $state(false);
 
   // Get time format preference from store
-  let use24Hour = false;
+  let use24Hour = $state(false);
   preferences.subscribe(prefs => {
     use24Hour = prefs.use24HourFormat;
   });
@@ -693,7 +696,7 @@
   }
 
   // Issue selector for the add/edit modal
-  let showModalIssueSelector = false;
+  let showModalIssueSelector = $state(false);
 
   function handleModalIssueSelect(issueKey: string | null) {
     editForm.issueKey = issueKey || '';
@@ -1152,7 +1155,7 @@
   <div class="toolbar-container">
     <div class="drag-spacer" data-tauri-drag-region></div>
     <div class="button-group">
-      <button class="btn btn-sm variant-filled icon-button" on:click={openAddModal} title="Add">
+      <button class="btn btn-sm variant-filled icon-button" onclick={openAddModal} title="Add">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <line x1="12" y1="5" x2="12" y2="19"></line>
           <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -1161,7 +1164,7 @@
       <button
         class="btn btn-sm variant-filled-error icon-button"
         disabled={selectedIds.size === 0}
-        on:click={handleDelete}
+        onclick={handleDelete}
         title="Delete"
       >
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1171,7 +1174,7 @@
       </button>
       <button
         class="btn btn-sm variant-filled icon-button sync-btn"
-        on:click={openSyncPanel}
+        onclick={openSyncPanel}
         disabled={syncing}
         title="Sync with Jira"
       >
@@ -1181,7 +1184,7 @@
       </button>
       <button
         class="btn btn-sm variant-filled icon-button"
-        on:click={toggleHidden}
+        onclick={toggleHidden}
         title={showHidden ? 'Hide hidden sessions' : 'Show hidden sessions'}
         aria-pressed={showHidden}
       >
@@ -1202,7 +1205,7 @@
       </svg>
       <span>Jira sync error: {syncError}</span>
       <a href="#/settings">Check settings</a>
-      <button class="banner-dismiss" on:click={() => syncError = null} title="Dismiss">✕</button>
+      <button class="banner-dismiss" onclick={() => syncError = null} title="Dismiss">✕</button>
     </div>
   {/if}
 
@@ -1214,7 +1217,7 @@
         <line x1="12" y1="16" x2="12.01" y2="16"/>
       </svg>
       <span>{actionError}</span>
-      <button class="banner-dismiss" on:click={() => actionError = null} title="Dismiss">✕</button>
+      <button class="banner-dismiss" onclick={() => actionError = null} title="Dismiss">✕</button>
     </div>
   {/if}
 
@@ -1226,7 +1229,7 @@
         <line x1="12" y1="17" x2="12.01" y2="17"/>
       </svg>
       <span>Warning: {actionWarning}</span>
-      <button class="banner-dismiss" on:click={() => actionWarning = null} title="Dismiss">✕</button>
+      <button class="banner-dismiss" onclick={() => actionWarning = null} title="Dismiss">✕</button>
     </div>
   {/if}
 
@@ -1234,7 +1237,7 @@
     <div class="hidden-panel">
       <div class="hidden-panel-header">
         <span class="hidden-panel-title">Hidden sessions</span>
-        <button class="banner-dismiss" on:click={() => showHidden = false} title="Close hidden sessions">✕</button>
+        <button class="banner-dismiss" onclick={() => showHidden = false} title="Close hidden sessions">✕</button>
       </div>
       {#if hiddenError}
         <div class="hidden-panel-error" role="alert">{hiddenError}</div>
@@ -1260,7 +1263,7 @@
             <button
               class="sync-link-btn"
               disabled={restoringId === hidden.id}
-              on:click={() => restoreHiddenSession(hidden.id)}
+              onclick={() => restoreHiddenSession(hidden.id)}
             >
               {restoringId === hidden.id ? 'Restoring…' : 'Restore'}
             </button>
@@ -1294,7 +1297,7 @@
           <tbody>
             {#each groupSessionsByWeek(sessions) as week}
             <!-- Week header row -->
-            <tr class="week-header" on:click={() => toggleWeek(week.weekKey)} role="button" tabindex="0" on:keydown={(e) => e.key === 'Enter' && toggleWeek(week.weekKey)}>
+            <tr class="week-header" onclick={() => toggleWeek(week.weekKey)} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && toggleWeek(week.weekKey)}>
               <td colspan="7">
                 <span class="week-toggle">{expandedWeeks.has(week.weekKey) ? '▼' : '▶'}</span>
                 <span class="week-label">{week.weekLabel}</span>
@@ -1304,17 +1307,17 @@
             <!-- Sessions for this week (only if expanded) -->
             {#if expandedWeeks.has(week.weekKey)}
               {#each week.sessions as session}
-            <tr class:selected={selectedIds.has(session.id)} data-session-id={session.id}>
+            <tr class={{ selected: selectedIds.has(session.id) }} data-session-id={session.id}>
               <td>
                 <input
                   type="checkbox"
                   checked={selectedIds.has(session.id)}
-                  on:change={() => toggleSelection(session.id)}
+                  onchange={() => toggleSelection(session.id)}
                 />
               </td>
               <td
                 class="editable-cell"
-                on:click={() => startEditingCell(session.id, 'start_date', session.start_date)}
+                onclick={() => startEditingCell(session.id, 'start_date', session.start_date)}
                 role="button"
                 tabindex="0"
               >
@@ -1323,15 +1326,15 @@
                     <input
                       type="date"
                       bind:value={editingDate}
-                      on:blur={() => saveCell(session.id, 'start_date')}
-                      on:keydown={(e) => handleCellKeyDown(e, session.id, 'start_date')}
+                      onblur={() => saveCell(session.id, 'start_date')}
+                      onkeydown={(e) => handleCellKeyDown(e, session.id, 'start_date')}
                       class="inline-edit-input date-input"
                     />
                     <input
                       type="text"
                       bind:value={editingTime}
-                      on:blur={() => saveCell(session.id, 'start_date')}
-                      on:keydown={(e) => handleCellKeyDown(e, session.id, 'start_date')}
+                      onblur={() => saveCell(session.id, 'start_date')}
+                      onkeydown={(e) => handleCellKeyDown(e, session.id, 'start_date')}
                       class="inline-edit-input time-input"
                       placeholder="HH:MM"
                       pattern="[0-2][0-9]:[0-5][0-9]"
@@ -1344,24 +1347,24 @@
               <td>
                 <div class="tags">
                   {#if session.issue_key}
-                    {@const colors = getTagColor(session.issue_key)}
+                    {const colors = $derived(getTagColor(session.issue_key))}
                     <span
                       class="tag issue-tag"
                       style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow};"
-                      on:click={() => startEditingIssueKey(session.id)}
-                      on:keydown={(e) => e.key === 'Enter' && startEditingIssueKey(session.id)}
+                      onclick={() => startEditingIssueKey(session.id)}
+                      onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session.id)}
                       role="button"
                       tabindex="0"
                     >
                       {session.issue_key}
                     </span>
                   {:else}
-                    <span class="tag no-issue-tag" on:click={() => startEditingIssueKey(session.id)} on:keydown={(e) => e.key === 'Enter' && startEditingIssueKey(session.id)} role="button" tabindex="0">
+                    <span class="tag no-issue-tag" onclick={() => startEditingIssueKey(session.id)} onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session.id)} role="button" tabindex="0">
                       + Assign issue
                     </span>
                   {/if}
                   {#each session.time_codes as tc}
-                    {@const colors = getTagColor(tc.name)}
+                    {const colors = $derived(getTagColor(tc.name))}
                     <span
                       class="tag"
                       style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow};"
@@ -1397,7 +1400,7 @@
               </td>
               <td
                 class="editable-cell"
-                on:click={() => startEditingCell(session.id, 'comment', session.comment || '')}
+                onclick={() => startEditingCell(session.id, 'comment', session.comment || '')}
                 role="button"
                 tabindex="0"
               >
@@ -1405,8 +1408,8 @@
                   <input
                     type="text"
                     bind:value={editingValue}
-                    on:blur={() => saveCell(session.id, 'comment')}
-                    on:keydown={(e) => handleCellKeyDown(e, session.id, 'comment')}
+                    onblur={() => saveCell(session.id, 'comment')}
+                    onkeydown={(e) => handleCellKeyDown(e, session.id, 'comment')}
                     class="inline-edit-input"
                   />
                 {:else}
@@ -1415,7 +1418,7 @@
               </td>
               <td
                 class="editable-cell"
-                on:click={() => startEditingCell(session.id, 'end_date', session.end_date || session.start_date)}
+                onclick={() => startEditingCell(session.id, 'end_date', session.end_date || session.start_date)}
                 role="button"
                 tabindex="0"
               >
@@ -1424,15 +1427,15 @@
                     <input
                       type="date"
                       bind:value={editingDate}
-                      on:blur={() => saveCell(session.id, 'end_date')}
-                      on:keydown={(e) => handleCellKeyDown(e, session.id, 'end_date')}
+                      onblur={() => saveCell(session.id, 'end_date')}
+                      onkeydown={(e) => handleCellKeyDown(e, session.id, 'end_date')}
                       class="inline-edit-input date-input"
                     />
                     <input
                       type="text"
                       bind:value={editingTime}
-                      on:blur={() => saveCell(session.id, 'end_date')}
-                      on:keydown={(e) => handleCellKeyDown(e, session.id, 'end_date')}
+                      onblur={() => saveCell(session.id, 'end_date')}
+                      onkeydown={(e) => handleCellKeyDown(e, session.id, 'end_date')}
                       class="inline-edit-input time-input"
                       placeholder="HH:MM"
                       pattern="[0-2][0-9]:[0-5][0-9]"
@@ -1484,20 +1487,20 @@
     <div
       class="modal-overlay"
       role="presentation"
-      on:click={closeEditModal}
-      on:keydown={(e) => e.key === 'Escape' && closeEditModal()}
+      onclick={closeEditModal}
+      onkeydown={(e) => e.key === 'Escape' && closeEditModal()}
     >
       <div
         class="modal"
         role="dialog"
         aria-modal="true"
         tabindex="-1"
-        on:click|stopPropagation
-        on:keydown|stopPropagation
+        onclick={stopPropagation(bubble('click'))}
+        onkeydown={stopPropagation(bubble('keydown'))}
       >
         <div class="modal-header">
           <h2>{editingSession ? 'Edit Session' : 'Add Session'}</h2>
-          <button class="close-btn" on:click={closeEditModal}>✕</button>
+          <button class="close-btn" onclick={closeEditModal}>✕</button>
         </div>
 
         <div class="modal-body">
@@ -1524,7 +1527,7 @@
             <label for="edit-issue-key">Issue Key</label>
             <div class="issue-key-row">
               <input id="edit-issue-key" type="text" bind:value={editForm.issueKey} placeholder="e.g., PROJ-123" />
-              <button type="button" class="browse-btn" on:click={() => showModalIssueSelector = true}>Browse</button>
+              <button type="button" class="browse-btn" onclick={() => showModalIssueSelector = true}>Browse</button>
             </div>
           </div>
 
@@ -1535,8 +1538,8 @@
         </div>
 
         <div class="modal-footer">
-          <button class="btn variant-ghost-surface" on:click={closeEditModal}>Cancel</button>
-          <button class="btn variant-filled-primary" on:click={saveSession}>Save</button>
+          <button class="btn variant-ghost-surface" onclick={closeEditModal}>Cancel</button>
+          <button class="btn variant-filled-primary" onclick={saveSession}>Save</button>
         </div>
       </div>
     </div>
@@ -1547,20 +1550,20 @@
     <div
       class="modal-overlay"
       role="presentation"
-      on:click={cancelDelete}
-      on:keydown={(e) => e.key === 'Escape' && cancelDelete()}
+      onclick={cancelDelete}
+      onkeydown={(e) => e.key === 'Escape' && cancelDelete()}
     >
       <div
         class="modal confirmation-modal"
         role="dialog"
         aria-modal="true"
         tabindex="-1"
-        on:click|stopPropagation
-        on:keydown|stopPropagation
+        onclick={stopPropagation(bubble('click'))}
+        onkeydown={stopPropagation(bubble('keydown'))}
       >
         <div class="modal-header">
           <h2>Confirm Delete</h2>
-          <button class="close-btn" on:click={cancelDelete}>✕</button>
+          <button class="close-btn" onclick={cancelDelete}>✕</button>
         </div>
 
         <div class="modal-body">
@@ -1597,21 +1600,21 @@
 
         <div class="modal-footer">
           {#if deleteStep === 'choice'}
-            <button class="btn variant-ghost-surface" on:click={cancelDelete} disabled={deleting}>Cancel</button>
-            <button class="btn variant-filled-primary" on:click={confirmLocalDelete} disabled={deleting}>
+            <button class="btn variant-ghost-surface" onclick={cancelDelete} disabled={deleting}>Cancel</button>
+            <button class="btn variant-filled-primary" onclick={confirmLocalDelete} disabled={deleting}>
               {deleting ? 'Removing…' : 'Remove from this app'}
             </button>
             <button
               class="btn variant-filled-error"
-              on:click={() => { deleteError = null; deleteStep = 'confirm-jira'; }}
+              onclick={() => { deleteError = null; deleteStep = 'confirm-jira'; }}
               disabled={deleting || getMirrorsToDelete(sessions).length === 0}
               title={getMirrorsToDelete(sessions).length === 0 ? 'No linked Jira worklogs selected' : 'Permanently delete linked worklogs from Jira'}
             >
               Delete from Jira…
             </button>
           {:else}
-            <button class="btn variant-ghost-surface" on:click={() => { deleteError = null; deleteStep = 'choice'; }} disabled={deleting}>Back</button>
-            <button class="btn variant-filled-error" on:click={confirmJiraDelete} disabled={deleting}>
+            <button class="btn variant-ghost-surface" onclick={() => { deleteError = null; deleteStep = 'choice'; }} disabled={deleting}>Back</button>
+            <button class="btn variant-filled-error" onclick={confirmJiraDelete} disabled={deleting}>
               {deleting ? 'Deleting…' : 'Delete from Jira'}
             </button>
           {/if}
@@ -1623,13 +1626,13 @@
 
 <!-- Sync Panel -->
 {#if showSyncPanel}
-  <!-- svelte-ignore a11y-click-events-have-key-events -->
-  <div class="sync-panel-overlay" on:click={closeSyncPanel} role="presentation">
-    <!-- svelte-ignore a11y-click-events-have-key-events -->
-    <div class="sync-panel" on:click|stopPropagation on:keydown|stopPropagation role="dialog" aria-modal="true" tabindex="-1">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="sync-panel-overlay" onclick={closeSyncPanel} role="presentation">
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div class="sync-panel" onclick={stopPropagation(bubble('click'))} onkeydown={stopPropagation(bubble('keydown'))} role="dialog" aria-modal="true" tabindex="-1">
       <div class="sync-panel-header">
         <h2>Sync with Jira</h2>
-        <button class="close-btn" on:click={closeSyncPanel} disabled={syncing}>✕</button>
+        <button class="close-btn" onclick={closeSyncPanel} disabled={syncing}>✕</button>
       </div>
 
       <div class="sync-panel-body">
@@ -1637,7 +1640,7 @@
           <button
             class="btn variant-filled-primary"
             disabled={syncing}
-            on:click={toggleSyncOptions}
+            onclick={toggleSyncOptions}
           >
             {syncing ? 'Syncing…' : 'Sync with Jira'}
           </button>
@@ -1666,10 +1669,9 @@
               {#each SYNC_RANGES as range, index}
                 <button
                   type="button"
-                  class="sync-tick"
-                  class:active={index === syncRangeIndex}
+                  class={{ 'sync-tick': true, active: index === syncRangeIndex }}
                   disabled={syncing}
-                  on:click={() => (syncRangeIndex = index)}
+                  onclick={() => (syncRangeIndex = index)}
                 >
                   {range.short}
                 </button>
@@ -1691,7 +1693,7 @@
                 type="button"
                 class="btn variant-ghost-surface"
                 disabled={syncing}
-                on:click={() => (showSyncOptions = false)}
+                onclick={() => (showSyncOptions = false)}
               >
                 Cancel
               </button>
@@ -1699,7 +1701,7 @@
                 type="button"
                 class="btn variant-filled-primary"
                 disabled={syncing}
-                on:click={runSyncFromOptions}
+                onclick={runSyncFromOptions}
               >
                 {syncing ? 'Syncing…' : 'Sync'}
               </button>
@@ -1798,7 +1800,7 @@
                 <button
                   class="sync-link-btn"
                   disabled={linkingId !== null}
-                  on:click={() => requestLink(match)}
+                  onclick={() => requestLink(match)}
                 >
                   {linkingId === match.local_id ? 'Linking…' : 'Link'}
                 </button>
@@ -1817,7 +1819,7 @@
       </div>
 
       <div class="sync-panel-footer">
-        <button class="btn variant-ghost-surface" on:click={closeSyncPanel} disabled={syncing}>Close</button>
+        <button class="btn variant-ghost-surface" onclick={closeSyncPanel} disabled={syncing}>Close</button>
       </div>
     </div>
   </div>
@@ -2596,10 +2598,6 @@
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
-  }
-
-  .secondary-btn {
-    background: var(--bg-secondary);
   }
 
   .sync-actions-hint {

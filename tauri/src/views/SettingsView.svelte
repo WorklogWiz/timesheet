@@ -5,26 +5,26 @@
   import { preferences } from '../lib/stores';
   import type { JiraConfig, OAuthConfig } from '../lib/types';
 
-  let syncResult = '';
-  let testingNotification = false;
+  let syncResult = $state('');
+  let testingNotification = $state(false);
 
   // App preferences
-  let use24HourFormat = false;
+  let use24HourFormat = $state(false);
   preferences.subscribe(prefs => {
     use24HourFormat = prefs.use24HourFormat;
   });
 
   // Jira configuration
-  let jiraConfigured = false;
-  let showJiraForm = false;
-  let jiraConfig: JiraConfig = {
+  let jiraConfigured = $state(false);
+  let showJiraForm = $state(false);
+  let jiraConfig: JiraConfig = $state({
     url: '',
     user: '',
     auth_type: 'token',
     token: '',
     projects: [],
-  };
-  let projectsInput = '';
+  });
+  let projectsInput = $state('');
   let originalToken = '';
 
   function parseProjectsInput(raw: string): string[] {
@@ -39,22 +39,22 @@
     }
     return result;
   }
-  let testingConnection = false;
-  let connectionResult = '';
-  let savingConfig = false;
+  let testingConnection = $state(false);
+  let connectionResult = $state('');
+  let savingConfig = $state(false);
 
   // Live connection status (verified against Jira, not just "config exists")
   type ConnectionStatus = 'unknown' | 'verifying' | 'connected' | 'error';
-  let connectionStatus: ConnectionStatus = 'unknown';
-  let connectionError = '';
+  let connectionStatus: ConnectionStatus = $state('unknown');
+  let connectionError = $state('');
 
   // OAuth configuration
-  let oauthConfig: OAuthConfig = {
+  let oauthConfig: OAuthConfig = $state({
     client_id: '',
     client_secret: '',
-  };
-  let oauthInProgress = false;
-  let oauthResult = '';
+  });
+  let oauthInProgress = $state(false);
+  let oauthResult = $state('');
 
   onMount(async () => {
     // Load Jira config
@@ -226,7 +226,7 @@
         <input
           type="checkbox"
           bind:checked={use24HourFormat}
-          on:change={() => preferences.setUse24Hour(use24HourFormat)}
+          onchange={() => preferences.setUse24Hour(use24HourFormat)}
         />
         Use 24-hour time format
       </label>
@@ -237,7 +237,7 @@
 
     <div class="form-group">
       <h3>Notifications</h3>
-      <button on:click={testNotification} disabled={testingNotification}>
+      <button onclick={testNotification} disabled={testingNotification}>
         {testingNotification ? 'Sending...' : '🔔 Test Sleep Notification'}
       </button>
       <div class="help-text">
@@ -250,7 +250,7 @@
     <h2>Jira Integration</h2>
 
     {#if jiraConfigured && !showJiraForm}
-      <div class="config-status" class:error-state={connectionStatus === 'error'}>
+      <div class={{ 'config-status': true, 'error-state': connectionStatus === 'error' }}>
         <div class="status-indicator {connectionStatus}"></div>
         <div>
           {#if connectionStatus === 'verifying'}
@@ -269,13 +269,13 @@
           {/if}
         </div>
         {#if connectionStatus === 'error'}
-          <button class="retry-btn" on:click={verifyStoredConnection}>Retry</button>
+          <button class="retry-btn" onclick={verifyStoredConnection}>Retry</button>
         {/if}
       </div>
 
       <div class="button-group">
-        <button on:click={() => showJiraForm = true}>Edit Configuration</button>
-        <button class="danger" on:click={removeJiraConfig}>Remove Configuration</button>
+        <button onclick={() => showJiraForm = true}>Edit Configuration</button>
+        <button class="danger" onclick={removeJiraConfig}>Remove Configuration</button>
       </div>
     {:else if showJiraForm || !jiraConfigured}
       <div class="jira-form">
@@ -368,12 +368,12 @@
               <code>http://127.0.0.1:8080/callback</code>
             </div>
 
-            <button class="oauth-button" on:click={startOAuthFlow} disabled={oauthInProgress}>
+            <button class="oauth-button" onclick={startOAuthFlow} disabled={oauthInProgress}>
               {oauthInProgress ? 'Connecting...' : '🔗 Connect with Atlassian OAuth'}
             </button>
 
             {#if oauthResult}
-              <div class="result-message" class:error={oauthResult.includes('failed')}>
+              <div class={{ 'result-message': true, error: oauthResult.includes('failed') }}>
                 {oauthResult}
               </div>
             {/if}
@@ -397,20 +397,20 @@
 
         {#if jiraConfig.auth_type === 'token'}
           <div class="button-group">
-            <button on:click={testConnection} disabled={testingConnection}>
+            <button onclick={testConnection} disabled={testingConnection}>
               {testingConnection ? 'Testing...' : 'Test Connection'}
             </button>
-            <button class="primary" on:click={saveJiraConfig} disabled={savingConfig}>
+            <button class="primary" onclick={saveJiraConfig} disabled={savingConfig}>
               {savingConfig ? 'Saving...' : 'Save Configuration'}
             </button>
             {#if jiraConfigured}
-              <button on:click={() => showJiraForm = false}>Cancel</button>
+              <button onclick={() => showJiraForm = false}>Cancel</button>
             {/if}
           </div>
         {/if}
 
         {#if connectionResult}
-          <div class="result-message" class:error={connectionResult.includes('failed')}>
+          <div class={{ 'result-message': true, error: connectionResult.includes('failed') }}>
             {connectionResult}
           </div>
         {/if}
@@ -418,7 +418,7 @@
     {/if}
 
     {#if syncResult}
-      <div class="result-message" class:error={syncResult.includes('failed')}>
+      <div class={{ 'result-message': true, error: syncResult.includes('failed') }}>
         {syncResult}
       </div>
     {/if}

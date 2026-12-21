@@ -1,13 +1,19 @@
 <script lang="ts">
+  import { run } from 'svelte/legacy';
+
   import { api } from '../lib/api';
   import type { JiraIssue } from '../lib/types';
 
-  export let show: boolean = false;
-  export let onSelect: (issueKey: string | null) => void;
-  export let onCancel: () => void;
+  interface Props {
+    show?: boolean;
+    onSelect: (issueKey: string | null) => void;
+    onCancel: () => void;
+  }
 
-  let availableIssues: JiraIssue[] = [];
-  let loadingIssues = false;
+  let { show = false, onSelect, onCancel }: Props = $props();
+
+  let availableIssues: JiraIssue[] = $state([]);
+  let loadingIssues = $state(false);
 
   // Generate a consistent color for an issue key or time code
   function getTagColor(tag: string): { bg: string; text: string; shadow: string } {
@@ -56,10 +62,6 @@
     }
   }
 
-  // Load issues when shown
-  $: if (show && availableIssues.length === 0) {
-    loadIssues();
-  }
 
   async function loadIssues() {
     loadingIssues = true;
@@ -93,22 +95,28 @@
   function handleOverlayClick() {
     onCancel();
   }
+  // Load issues when shown
+  run(() => {
+    if (show && availableIssues.length === 0) {
+      loadIssues();
+    }
+  });
 </script>
 
 {#if show}
   <div
     class="issue-dropdown-overlay"
-    on:click={handleOverlayClick}
-    on:keydown={(e) => e.key === 'Escape' && onCancel()}
+    onclick={handleOverlayClick}
+    onkeydown={(e) => e.key === 'Escape' && onCancel()}
     role="presentation"
   >
     <div
       class="issue-dropdown"
-      on:click={(e) => e.stopPropagation()}
+      onclick={(e) => e.stopPropagation()}
       role="dialog"
       aria-modal="true"
       tabindex="-1"
-      on:keydown={(e) => e.stopPropagation()}
+      onkeydown={(e) => e.stopPropagation()}
     >
       <div class="issue-dropdown-header">Select Issue</div>
 
@@ -116,18 +124,18 @@
         <div class="issue-dropdown-loading">Loading issues...</div>
       {:else}
         <div class="issue-dropdown-item"
-          on:click={() => handleSelect(null)}
-          on:keydown={(e) => e.key === 'Enter' && handleSelect(null)}
+          onclick={() => handleSelect(null)}
+          onkeydown={(e) => e.key === 'Enter' && handleSelect(null)}
           role="button"
           tabindex="0"
         >
           <span class="issue-dropdown-key no-issue">No issue</span>
         </div>
         {#each availableIssues.slice(0, 20) as issue}
-          {@const colors = getTagColor(issue.key)}
+          {const colors = $derived(getTagColor(issue.key))}
           <div class="issue-dropdown-item"
-            on:click={() => handleSelect(issue.key)}
-            on:keydown={(e) => e.key === 'Enter' && handleSelect(issue.key)}
+            onclick={() => handleSelect(issue.key)}
+            onkeydown={(e) => e.key === 'Enter' && handleSelect(issue.key)}
             role="button"
             tabindex="0"
           >
