@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 worklog-core = { path = "../worklog-core" }
-rusqlite = { version = "0.36", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.41", features = ["bundled", "chrono"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde_json = "1"
 log = "0.4"
