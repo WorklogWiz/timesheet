@@ -153,31 +153,43 @@
     }
   }
 
-  onMount(async () => {
-    await loadSessions();
+  onMount(() => {
+    let destroyed = false;
+    const cleanups: Array<() => void> = [];
+    const register = (promise: Promise<() => void>) => {
+      promise
+        .then((unlisten) => {
+          if (destroyed) {
+            unlisten();
+          } else {
+            cleanups.push(unlisten);
+          }
+        })
+        .catch((error) => console.error('Failed to listen for event:', error));
+    };
 
     // Listen for refresh and session-updated events
-    const unlistenRefresh = await listen('refresh-data', () => {
+    register(listen('refresh-data', () => {
       loadSessions();
-    });
+    }));
 
-    const unlistenUpdate = await listen('session-updated', () => {
+    register(listen('session-updated', () => {
       console.log('SessionsView received session-updated event');
       loadSessions(true); // Preserve expanded weeks when reloading from external updates
-    });
+    }));
 
-    const unlistenTimerStarted = await listen('timer-started', () => {
+    register(listen('timer-started', () => {
       console.log('SessionsView received timer-started event');
       loadSessions(true); // Preserve expanded weeks when timer starts
-    });
+    }));
 
     // Listen for sync events
     // Open add-session modal when backend requests it (e.g. after "Worked on Something Else" sleep response)
-    const unlistenOpenAdd = await listen('open-add-session', () => {
+    register(listen('open-add-session', () => {
       openAddModal();
-    });
+    }));
 
-    const unlistenSyncStarted = await listen('sync-started', () => {
+    register(listen('sync-started', () => {
       console.log('Sync started');
       syncing = true;
       syncResult = null;
@@ -187,9 +199,9 @@
         clearTimeout(syncResultTimeout);
         syncResultTimeout = null;
       }
-    });
+    }));
 
-    const unlistenSyncCompleted = await listen<{
+    register(listen<{
       success: boolean;
       added?: number;
       updated?: number;
@@ -239,17 +251,17 @@
       // Reload sessions after sync
       loadSessions(true);
       if (showHidden) loadHiddenSessions();
-    });
+    }));
+
+    void loadSessions();
 
     return () => {
-      unlistenRefresh();
-      unlistenUpdate();
-      unlistenTimerStarted();
-      unlistenOpenAdd();
-      unlistenSyncStarted();
-      unlistenSyncCompleted();
+      destroyed = true;
+      for (const cleanup of cleanups) cleanup();
+      cleanups.length = 0;
       if (syncResultTimeout) {
         clearTimeout(syncResultTimeout);
+        syncResultTimeout = null;
       }
     };
   });
