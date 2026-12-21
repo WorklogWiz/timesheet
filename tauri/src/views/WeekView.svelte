@@ -6,25 +6,25 @@
   import IssueSelector from '../components/IssueSelector.svelte';
   import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 
-  let sessions: TaskSession[] = [];
+  let sessions: TaskSession[] = $state([]);
   let activeTimer: TaskSession | null = null;
-  let currentWeekStart = getWeekStart(new Date());
-  let loading = true;
-  let currentTime = new Date();
+  let currentWeekStart = $state(getWeekStart(new Date()));
+  let loading = $state(true);
+  let currentTime = $state(new Date());
   const hours = Array.from({ length: 24 }, (_, i) => i);
   let savedScrollPosition = 0; // Store scroll position when navigating weeks
 
   // Inline editing state
-  let editingSessionId: string | null = null;
-  let editingField: string | null = null;
-  let editingValue = '';
-  let editingStartTime = '';
-  let editingEndTime = '';
-  let showIssueSelector = false;
+  let editingSessionId: string | null = $state(null);
+  let editingField: string | null = $state(null);
+  let editingValue = $state('');
+  let editingStartTime = $state('');
+  let editingEndTime = $state('');
+  let showIssueSelector = $state(false);
   let currentEditingSession: TaskSession | null = null;
 
   // Get time format preference from store
-  let use24Hour = false;
+  let use24Hour = $state(false);
   preferences.subscribe(prefs => {
     use24Hour = prefs.use24HourFormat;
   });
@@ -450,14 +450,14 @@
       {/if}
     </div>
     <div class="drag-spacer" data-tauri-drag-region></div>
-    <button class="btn btn-sm variant-filled today-button" on:click={goToToday}>Today</button>
+    <button class="btn btn-sm variant-filled today-button" onclick={goToToday}>Today</button>
     <div class="button-group">
-      <button class="btn btn-sm variant-filled icon-button" on:click={previousWeek} title="Previous Week">
+      <button class="btn btn-sm variant-filled icon-button" onclick={previousWeek} title="Previous Week">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="15 18 9 12 15 6"></polyline>
         </svg>
       </button>
-      <button class="btn btn-sm variant-filled icon-button" on:click={nextWeek} title="Next Week">
+      <button class="btn btn-sm variant-filled icon-button" onclick={nextWeek} title="Next Week">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="9 18 15 12 9 6"></polyline>
         </svg>
@@ -485,16 +485,16 @@
 
         <!-- Day columns -->
         {#each Array(7) as _, dayIndex}
-          {@const dayDate = new Date(currentWeekStart.getTime() + dayIndex * 24 * 60 * 60 * 1000)}
-          {@const daySessions = sessions.filter(s => {
+          {const dayDate = $derived(new Date(currentWeekStart.getTime() + dayIndex * 24 * 60 * 60 * 1000))}
+          {const daySessions = $derived(sessions.filter(s => {
             const sessionDate = new Date(s.start_date);
             return sessionDate.toDateString() === dayDate.toDateString();
-          })}
+          }))}
 
           <div class="day-column">
-            <div class="day-header" class:today={isToday(dayDate)}>
+            <div class={{ 'day-header': true, today: isToday(dayDate) }}>
               <div class="day-name">{dayDate.toLocaleDateString(undefined, { weekday: 'short' })}</div>
-              <div class="day-date" class:today-date={isToday(dayDate)}>{dayDate.getDate()}</div>
+              <div class={{ 'day-date': true, 'today-date': isToday(dayDate) }}>{dayDate.getDate()}</div>
             </div>
 
             <div class="day-content">
@@ -513,22 +513,20 @@
               <!-- Sessions -->
               <div class="sessions-container">
                 {#each daySessions as session}
-                  {@const pos = getSessionPosition(session)}
+                  {const pos = $derived(getSessionPosition(session))}
                   <div
-                    class="session-block"
-                    class:in-progress={session.in_progress}
-                    class:editing={editingSessionId === session.id}
+                    class={{ 'session-block': true, 'in-progress': session.in_progress, editing: editingSessionId === session.id }}
                     style="top: {pos.top}; height: {pos.height}"
                   >
                     <div class="session-content">
                       <div class="session-tags">
                         {#if session.issue_key}
-                          {@const colors = getTagColor(session.issue_key)}
+                          {const colors = $derived(getTagColor(session.issue_key))}
                           <span
                             class="session-tag editable"
                             style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow}; cursor: pointer;"
-                            on:click={() => startEditingIssueKey(session)}
-                            on:keydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
+                            onclick={() => startEditingIssueKey(session)}
+                            onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
                             role="button"
                             tabindex="0"
                           >
@@ -537,8 +535,8 @@
                         {:else}
                           <span
                             class="session-tag no-issue-tag"
-                            on:click={() => startEditingIssueKey(session)}
-                            on:keydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
+                            onclick={() => startEditingIssueKey(session)}
+                            onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
                             role="button"
                             tabindex="0"
                           >
@@ -546,7 +544,7 @@
                           </span>
                         {/if}
                         {#each session.time_codes as tc}
-                          {@const colors = getTagColor(tc.name)}
+                          {const colors = $derived(getTagColor(tc.name))}
                           <span
                             class="session-tag"
                             style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow};"
@@ -562,8 +560,8 @@
                           <input
                             type="text"
                             bind:value={editingStartTime}
-                            on:blur={() => saveTime(session.id, session)}
-                            on:keydown={(e) => handleKeyDown(e, session.id, 'time', session)}
+                            onblur={() => saveTime(session.id, session)}
+                            onkeydown={(e) => handleKeyDown(e, session.id, 'time', session)}
                             class="time-input-inline"
                             placeholder="HH:MM"
                             pattern="[0-2][0-9]:[0-5][0-9]"
@@ -572,8 +570,8 @@
                           <input
                             type="text"
                             bind:value={editingEndTime}
-                            on:blur={() => saveTime(session.id, session)}
-                            on:keydown={(e) => handleKeyDown(e, session.id, 'time', session)}
+                            onblur={() => saveTime(session.id, session)}
+                            onkeydown={(e) => handleKeyDown(e, session.id, 'time', session)}
                             class="time-input-inline"
                             placeholder="HH:MM"
                             pattern="[0-2][0-9]:[0-5][0-9]"
@@ -582,8 +580,8 @@
                       {:else}
                         <div
                           class="session-time editable"
-                          on:click={() => startEditingTime(session.id, session)}
-                          on:keydown={(e) => e.key === 'Enter' && startEditingTime(session.id, session)}
+                          onclick={() => startEditingTime(session.id, session)}
+                          onkeydown={(e) => e.key === 'Enter' && startEditingTime(session.id, session)}
                           role="button"
                           tabindex="0"
                         >
@@ -599,16 +597,16 @@
                         <input
                           type="text"
                           bind:value={editingValue}
-                          on:blur={() => saveComment(session.id, session)}
-                          on:keydown={(e) => handleKeyDown(e, session.id, 'comment', session)}
+                          onblur={() => saveComment(session.id, session)}
+                          onkeydown={(e) => handleKeyDown(e, session.id, 'comment', session)}
                           class="comment-input-inline"
                           placeholder="Add comment..."
                         />
                       {:else}
                         <div
                           class="session-comment editable"
-                          on:click={() => startEditingComment(session.id, session.comment || '')}
-                          on:keydown={(e) => e.key === 'Enter' && startEditingComment(session.id, session.comment || '')}
+                          onclick={() => startEditingComment(session.id, session.comment || '')}
+                          onkeydown={(e) => e.key === 'Enter' && startEditingComment(session.id, session.comment || '')}
                           role="button"
                           tabindex="0"
                         >

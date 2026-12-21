@@ -1,11 +1,14 @@
 <script lang="ts">
+  import { createBubbler, stopPropagation } from 'svelte/legacy';
+
+  const bubble = createBubbler();
   import { listen } from '@tauri-apps/api/event';
   import { onMount, onDestroy } from 'svelte';
   import { handleSleepResponse } from '../lib/sleepMonitor';
 
-  let isVisible = false;
-  let sleepDuration = '';
-  let issueKey: string | null = null;
+  let isVisible = $state(false);
+  let sleepDuration = $state('');
+  let issueKey: string | null = $state(null);
   let unlisten: (() => void) | null = null;
 
   onMount(async () => {
@@ -40,8 +43,8 @@
 </script>
 
 {#if isVisible}
-  <div class="sleep-dialog-overlay" role="presentation" on:click={handleContinue} on:keydown={handleKeydown}>
-    <div class="sleep-dialog" role="dialog" aria-modal="true" tabindex="-1" on:click|stopPropagation on:keydown|stopPropagation>
+  <div class="sleep-dialog-overlay" role="presentation" onclick={handleContinue} onkeydown={handleKeydown}>
+    <div class="sleep-dialog" role="dialog" aria-modal="true" tabindex="-1" onclick={stopPropagation(bubble('click'))} onkeydown={stopPropagation(bubble('keydown'))}>
       <div class="dialog-icon">
         <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10z"/>
@@ -68,14 +71,14 @@
       <p class="question">What would you like to do?</p>
 
       <div class="button-group">
-        <button class="btn btn-secondary" on:click={handleStop}>
+        <button class="btn btn-secondary" onclick={handleStop}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
           </svg>
           Stop Timer
         </button>
 
-        <button class="btn btn-primary" on:click={handleContinue}>
+        <button class="btn btn-primary" onclick={handleContinue}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <polygon points="5 3 19 12 5 21 5 3"/>
           </svg>
