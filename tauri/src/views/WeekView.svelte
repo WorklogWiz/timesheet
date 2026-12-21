@@ -1,18 +1,20 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api } from '../lib/api';
   import { preferences } from '../lib/stores';
   import type { TaskSession } from '../lib/types';
   import IssueSelector from '../components/IssueSelector.svelte';
-  import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { emit, listen } from '@tauri-apps/api/event';
 
   let sessions: TaskSession[] = $state([]);
   let activeTimer: TaskSession | null = null;
   let currentWeekStart = $state(getWeekStart(new Date()));
   let loading = $state(true);
   let currentTime = $state(new Date());
+  let calendarContainer: HTMLDivElement | null = $state(null);
   const hours = Array.from({ length: 24 }, (_, i) => i);
   let savedScrollPosition = 0; // Store scroll position when navigating weeks
+  let pendingScroll: 'working-hours' | 'restore' | null = 'working-hours';
 
   // Inline editing state
   let editingSessionId: string | null = $state(null);
@@ -103,51 +105,40 @@
     }).format(date);
   }
 
-  function previousWeek() {
-    // Save current scroll position
-    const container = document.querySelector('.calendar-container');
-    if (container) {
-      savedScrollPosition = container.scrollTop;
+  function shiftWeek(days: number) {
+    if (calendarContainer) {
+      savedScrollPosition = calendarContainer.scrollTop;
     }
-    currentWeekStart = new Date(currentWeekStart.setDate(currentWeekStart.getDate() - 7));
-    loadSessions();
-    // Restore scroll position after a brief delay
-    setTimeout(() => restoreScrollPosition(), 50);
+    pendingScroll = 'restore';
+    const next = new Date(currentWeekStart);
+    next.setDate(next.getDate() + days);
+    currentWeekStart = next;
+    void loadSessions();
+  }
+
+  function previousWeek() {
+    shiftWeek(-7);
   }
 
   function nextWeek() {
-    // Save current scroll position
-    const container = document.querySelector('.calendar-container');
-    if (container) {
-      savedScrollPosition = container.scrollTop;
-    }
-    currentWeekStart = new Date(currentWeekStart.setDate(currentWeekStart.getDate() + 7));
-    loadSessions();
-    // Restore scroll position after a brief delay
-    setTimeout(() => restoreScrollPosition(), 50);
+    shiftWeek(7);
   }
 
   function goToToday() {
+    pendingScroll = 'working-hours';
     currentWeekStart = getWeekStart(new Date());
-    loadSessions();
-    // Reset to default scroll when going to today
-    setTimeout(() => scrollToWorkingHours(), 50);
+    void loadSessions();
   }
 
-  function restoreScrollPosition() {
-    const container = document.querySelector('.calendar-container');
-    if (container && savedScrollPosition > 0) {
-      container.scrollTop = savedScrollPosition;
+  function applyPendingScroll() {
+    if (!calendarContainer) return;
+    if (pendingScroll === 'restore' && savedScrollPosition > 0) {
+      calendarContainer.scrollTop = savedScrollPosition;
+    } else if (pendingScroll === 'working-hours') {
+      // Default to 7:00 AM (working hours start); each hour is 60px.
+      calendarContainer.scrollTop = 7 * 60;
     }
-  }
-
-  function scrollToWorkingHours() {
-    const container = document.querySelector('.calendar-container');
-    if (container) {
-      // Default to 7:00 AM (working hours start)
-      // Each hour is 60px, so 7 AM is at 7 * 60 = 420px
-      container.scrollTop = 7 * 60;
-    }
+    pendingScroll = null;
   }
 
   function getWeekTitle(): string {
@@ -401,31 +392,42 @@
       console.error('Failed to load sessions:', error);
     } finally {
       loading = false;
+      await tick();
+      applyPendingScroll();
     }
   }
 
-  onMount(async () => {
-    loadSessions();
+  onMount(() => {
+    let destroyed = false;
+    const cleanups: Array<() => void> = [];
+    const register = (promise: Promise<() => void>) => {
+      promise
+        .then((unlisten) => {
+          if (destroyed) {
+            unlisten();
+          } else {
+            cleanups.push(unlisten);
+          }
+        })
+        .catch((error) => console.error('Failed to listen for event:', error));
+    };
 
     // Listen for refresh and session-updated events
-    const unlistenRefresh = await listen('refresh-data', () => {
+    register(listen('refresh-data', () => {
       loadSessions();
-    });
+    }));
 
-    const unlistenUpdate = await listen('session-updated', () => {
+    register(listen('session-updated', () => {
       console.log('WeekView received session-updated event');
       loadSessions();
-    });
+    }));
 
-    const unlistenTimerStarted = await listen('timer-started', () => {
+    register(listen('timer-started', () => {
       console.log('WeekView received timer-started event');
       loadSessions();
-    });
+    }));
 
-    // Scroll to working hours (7:00 AM - 7:00 PM)
-    setTimeout(() => {
-      scrollToWorkingHours();
-    }, 100); // Small delay to ensure DOM is ready
+    void loadSessions();
 
     // Update current time every minute
     const interval = setInterval(() => {
@@ -433,10 +435,10 @@
     }, 60000);
 
     return () => {
+      destroyed = true;
       clearInterval(interval);
-      unlistenRefresh();
-      unlistenUpdate();
-      unlistenTimerStarted();
+      for (const cleanup of cleanups) cleanup();
+      cleanups.length = 0;
     };
   });
 </script>
@@ -468,7 +470,7 @@
   {#if loading}
     <div class="loading">Loading...</div>
   {:else}
-    <div class="calendar-container">
+    <div class="calendar-container" bind:this={calendarContainer}>
       <div class="calendar-grid">
         <!-- Time labels column -->
         <div class="time-column">
