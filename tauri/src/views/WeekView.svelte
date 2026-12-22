@@ -1,99 +1,206 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { get } from 'svelte/store';
   import { api } from '../lib/api';
   import { preferences } from '../lib/stores';
+  import { getTagStyle } from '../lib/tagColor';
+  import { theme } from '../lib/theme';
   import type { TaskSession } from '../lib/types';
-  import IssueSelector from '../components/IssueSelector.svelte';
+  import SessionEditor from '../components/SessionEditor.svelte';
+  import Modal from '../components/Modal.svelte';
   import { emit, listen } from '@tauri-apps/api/event';
+  import {
+    formatDurationSeconds,
+    formatSessionTimeRange,
+    getSessionSyncState,
+    getSyncDescription,
+    getSyncLabel,
+    sessionDurationSeconds,
+  } from '../lib/sessionStatus';
+  import {
+    getSessionBlockPosition,
+    getSessionRangeFromOffset,
+    getWeekStart,
+    HOUR_HEIGHT,
+    WORK_END_HOUR,
+    WORK_START_HOUR,
+  } from '../lib/week';
+  import {
+    goToToday,
+    realignWeekStart,
+    shiftWeek,
+    weekNavigationToken,
+    weekScrollMode,
+    weekStart,
+  } from '../lib/weekNavigation';
+
+  interface Props {
+    visible?: boolean;
+  }
+
+  let { visible = true }: Props = $props();
 
   let sessions: TaskSession[] = $state([]);
   let activeTimer: TaskSession | null = null;
-  let currentWeekStart = $state(getWeekStart(new Date()));
+  const currentWeekStart = $derived($weekStart);
   let loading = $state(true);
-  let currentTime = $state(new Date());
-  let calendarContainer: HTMLDivElement | null = $state(null);
+  let calendarContainer: HTMLElement | null = $state(null);
   const hours = Array.from({ length: 24 }, (_, i) => i);
   let savedScrollPosition = 0; // Store scroll position when navigating weeks
+  let lastVisibleScroll = 0;
   let pendingScroll: 'working-hours' | 'restore' | null = 'working-hours';
+  let now = $state(new Date());
 
-  // Inline editing state
-  let editingSessionId: string | null = $state(null);
-  let editingField: string | null = $state(null);
-  let editingValue = $state('');
-  let editingStartTime = $state('');
-  let editingEndTime = $state('');
-  let showIssueSelector = $state(false);
-  let currentEditingSession: TaskSession | null = null;
-
-  // Get time format preference from store
-  let use24Hour = $state(false);
-  preferences.subscribe(prefs => {
-    use24Hour = prefs.use24HourFormat;
+  let wasVisible = $state(false);
+  $effect(() => {
+    if (visible === wasVisible) return;
+    if (visible) {
+      wasVisible = true;
+      void tick().then(() => {
+        if (!visible || !calendarContainer) return;
+        if (pendingScroll !== null) {
+          applyPendingScroll();
+        } else if (lastVisibleScroll > 0) {
+          calendarContainer.scrollTop = lastVisibleScroll;
+        }
+      });
+    } else {
+      wasVisible = false;
+    }
   });
 
-  // Generate a consistent color for an issue key or time code
-  function getTagColor(tag: string): { bg: string; text: string; shadow: string } {
-    // Use a better hash function (DJB2) for better distribution
-    let hash = 5381;
-    for (let i = 0; i < tag.length; i++) {
-      hash = ((hash << 5) + hash) + tag.charCodeAt(i); // hash * 33 + c
-    }
-
-    // Curated color palette (hues that look good together)
-    // Using colors inspired by macOS system colors
-    const colorPalette = [
-      { hue: 211, name: 'Blue' },      // System blue
-      { hue: 154, name: 'Green' },     // System green
-      { hue: 349, name: 'Red' },       // System red
-      { hue: 40, name: 'Orange' },     // System orange
-      { hue: 281, name: 'Purple' },    // System purple
-      { hue: 186, name: 'Teal' },      // Teal
-      { hue: 320, name: 'Pink' },      // Pink
-      { hue: 26, name: 'Brown' },      // Brown
-      { hue: 200, name: 'Cyan' },      // Cyan
-      { hue: 95, name: 'Lime' },       // Lime
-      { hue: 265, name: 'Indigo' },    // Indigo
-      { hue: 15, name: 'Coral' }       // Coral
-    ];
-
-    // Select a color from the palette based on hash
-    const colorIndex = Math.abs(hash) % colorPalette.length;
-    const hue = colorPalette[colorIndex].hue;
-
-    // Use different saturation/lightness for light/dark mode
-    const isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-
-    if (isDark) {
-      return {
-        bg: `hsl(${hue}, 45%, 25%)`,
-        text: `hsl(${hue}, 65%, 80%)`,
-        shadow: `hsla(${hue}, 45%, 15%, 0.4)`
-      };
-    } else {
-      return {
-        bg: `hsl(${hue}, 50%, 92%)`,
-        text: `hsl(${hue}, 70%, 40%)`,
-        shadow: `hsla(${hue}, 50%, 70%, 0.15)`
-      };
+  function handleCalendarScroll(event: Event) {
+    if (!visible) return;
+    const el = event.currentTarget as HTMLElement | null;
+    if (el) {
+      lastVisibleScroll = el.scrollTop;
     }
   }
 
-  function getWeekStart(date: Date): Date {
-    const d = new Date(date);
-    const day = d.getDay(); // 0 = Sunday, 1 = Monday, etc.
-    // Calculate days to Monday (first day of week)
-    // If Sunday (0), go back 6 days; otherwise go back (day - 1) days
-    const diff = day === 0 ? -6 : 1 - day;
-    d.setDate(d.getDate() + diff);
-    // Set to midnight (start of day)
-    d.setHours(0, 0, 0, 0);
-    return d;
+  // Shared session editor state
+  let showEditor = $state(false);
+  let editorSession = $state<TaskSession | null>(null);
+  let editorPrefill = $state<{ start: string; end: string } | null>(null);
+
+  const use24Hour = $derived($preferences.use24HourFormat);
+  const firstDayOfWeek = $derived($preferences.firstDayOfWeek);
+  const SHOW_WEEKENDS_KEY = 'weekShowWeekends';
+  let showWeekends = $state(loadShowWeekends());
+
+  function loadShowWeekends(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      return localStorage.getItem(SHOW_WEEKENDS_KEY) === 'true';
+    } catch {
+      return false;
+    }
   }
 
-  function formatDate(date: Date): string {
-    // Use system locale (undefined) to respect user's regional settings
-    return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  function toggleShowWeekends(event: Event) {
+    showWeekends = (event.currentTarget as HTMLInputElement).checked;
+    try {
+      localStorage.setItem(SHOW_WEEKENDS_KEY, String(showWeekends));
+    } catch {
+      // Presentation-only preference; keep in-memory state if storage is unavailable.
+    }
   }
+
+  interface WorkingHours {
+    start: number;
+    end: number;
+  }
+
+  const WORKING_HOURS_KEY = 'weekWorkingHours';
+  const DEFAULT_WORKING_HOURS: WorkingHours = {
+    start: WORK_START_HOUR,
+    end: WORK_END_HOUR,
+  };
+  const START_HOUR_OPTIONS = Array.from({ length: 23 }, (_, i) => i);
+  const END_HOUR_OPTIONS = Array.from({ length: 23 }, (_, i) => i + 1);
+
+  function isValidWorkingHours(value: unknown): value is WorkingHours {
+    if (typeof value !== 'object' || value === null) return false;
+    const candidate = value as Partial<WorkingHours>;
+    return (
+      Number.isInteger(candidate.start) &&
+      Number.isInteger(candidate.end) &&
+      candidate.start! >= 0 &&
+      candidate.end! <= 23 &&
+      candidate.end! > candidate.start!
+    );
+  }
+
+  function loadWorkingHours(): WorkingHours {
+    if (typeof window === 'undefined') return DEFAULT_WORKING_HOURS;
+    try {
+      const raw = localStorage.getItem(WORKING_HOURS_KEY);
+      if (!raw) return DEFAULT_WORKING_HOURS;
+      const parsed: unknown = JSON.parse(raw);
+      return isValidWorkingHours(parsed) ? parsed : DEFAULT_WORKING_HOURS;
+    } catch {
+      return DEFAULT_WORKING_HOURS;
+    }
+  }
+
+  let workingHours = $state<WorkingHours>(loadWorkingHours());
+  let showWorkingHoursEditor = $state(false);
+  let workingStartInput = $state(DEFAULT_WORKING_HOURS.start);
+  let workingEndInput = $state(DEFAULT_WORKING_HOURS.end);
+  let workingHoursError = $state<string | null>(null);
+
+  function openWorkingHoursEditor() {
+    workingStartInput = workingHours.start;
+    workingEndInput = workingHours.end;
+    workingHoursError = null;
+    showWorkingHoursEditor = true;
+  }
+
+  function closeWorkingHoursEditor() {
+    showWorkingHoursEditor = false;
+    workingHoursError = null;
+  }
+
+  function saveWorkingHours() {
+    if (!Number.isInteger(workingStartInput) || !Number.isInteger(workingEndInput) || workingEndInput <= workingStartInput) {
+      workingHoursError = 'End hour must be after start hour.';
+      return;
+    }
+    workingHours = { start: workingStartInput, end: workingEndInput };
+    try {
+      localStorage.setItem(WORKING_HOURS_KEY, JSON.stringify(workingHours));
+    } catch {
+      // Presentation-only preference; keep in-memory state if storage is unavailable.
+    }
+    closeWorkingHoursEditor();
+  }
+
+  let lastFirstDayOfWeek = get(preferences).firstDayOfWeek;
+  $effect(() => {
+    if (firstDayOfWeek === lastFirstDayOfWeek) return;
+    lastFirstDayOfWeek = firstDayOfWeek;
+    realignWeekStart();
+    void loadSessions();
+  });
+
+  let lastNavigationToken = 0;
+  $effect(() => {
+    const token = $weekNavigationToken;
+    if (token === lastNavigationToken) return;
+    lastNavigationToken = token;
+    const mode = get(weekScrollMode);
+    weekScrollMode.set('restore');
+    const focusWasInside = calendarContainer?.contains(document.activeElement) ?? false;
+    if (calendarContainer) {
+      savedScrollPosition = calendarContainer.scrollTop;
+    }
+    pendingScroll = mode === 'working-hours' ? 'working-hours' : 'restore';
+    if (focusWasInside) {
+      calendarContainer?.focus({ preventScroll: true });
+    }
+    void loadSessions();
+  });
+
+  const activeTheme = $derived($theme);
 
   function formatTime(hour: number): string {
     // Create a date with the given hour and use preference for 12/24 hour format
@@ -105,273 +212,185 @@
     }).format(date);
   }
 
-  function shiftWeek(days: number) {
-    if (calendarContainer) {
-      savedScrollPosition = calendarContainer.scrollTop;
+  const weekDays = $derived.by(() => {
+    const days: Array<{ date: Date; daySessions: TaskSession[] }> = [];
+    for (let offset = 0; offset < 7; offset += 1) {
+      const date = new Date(currentWeekStart);
+      date.setDate(date.getDate() + offset);
+      const dayOfWeek = date.getDay();
+      if (!showWeekends && (dayOfWeek === 0 || dayOfWeek === 6)) {
+        continue;
+      }
+      const dateKey = date.toDateString();
+      const daySessions = sessions
+        .filter((session) => new Date(session.start_date).toDateString() === dateKey)
+        .sort((a, b) => new Date(a.start_date).getTime() - new Date(b.start_date).getTime());
+      days.push({ date, daySessions });
     }
-    pendingScroll = 'restore';
-    const next = new Date(currentWeekStart);
-    next.setDate(next.getDate() + days);
-    currentWeekStart = next;
-    void loadSessions();
-  }
-
-  function previousWeek() {
-    shiftWeek(-7);
-  }
-
-  function nextWeek() {
-    shiftWeek(7);
-  }
-
-  function goToToday() {
-    pendingScroll = 'working-hours';
-    currentWeekStart = getWeekStart(new Date());
-    void loadSessions();
-  }
+    return days;
+  });
 
   function applyPendingScroll() {
     if (!calendarContainer) return;
     if (pendingScroll === 'restore' && savedScrollPosition > 0) {
       calendarContainer.scrollTop = savedScrollPosition;
     } else if (pendingScroll === 'working-hours') {
-      // Default to 7:00 AM (working hours start); each hour is 60px.
-      calendarContainer.scrollTop = 7 * 60;
+      // Default to the configured working-hours start; each hour is HOUR_HEIGHT pixels.
+      calendarContainer.scrollTop = workingHours.start * HOUR_HEIGHT;
     }
     pendingScroll = null;
   }
 
-  function getWeekTitle(): string {
-    // Get the month name
-    const month = currentWeekStart.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
-
-    // Calculate week number (ISO 8601)
-    const oneJan = new Date(currentWeekStart.getFullYear(), 0, 1);
-    const numberOfDays = Math.floor((currentWeekStart.getTime() - oneJan.getTime()) / (24 * 60 * 60 * 1000));
-    const weekNumber = Math.ceil((numberOfDays + oneJan.getDay() + 1) / 7);
-
-    return `${month} - Week ${weekNumber}`;
+  function isToday(date: Date): boolean {
+    return date.toDateString() === now.toDateString();
   }
 
-  function getWeekTotalHours(): string {
-    let totalMinutes = 0;
+  function getSessionDurationLabel(session: TaskSession): string {
+    return formatDurationSeconds(sessionDurationSeconds(session, now));
+  }
 
-    for (const session of sessions) {
-      const start = new Date(session.start_date);
-      const end = session.end_date ? new Date(session.end_date) : new Date();
-      const durationMinutes = (end.getTime() - start.getTime()) / (1000 * 60);
-      totalMinutes += durationMinutes;
+  function getTotalDurationLabel(list: TaskSession[]): string {
+    let totalSeconds = 0;
+    for (const session of list) {
+      totalSeconds += sessionDurationSeconds(session, now) ?? 0;
     }
-
-    const hours = Math.floor(totalMinutes / 60);
-    const minutes = Math.round(totalMinutes % 60);
-
-    if (hours === 0 && minutes === 0) {
+    if (totalSeconds <= 0) {
       return '';
     }
-
-    if (minutes === 0) {
-      return `${hours}h`;
-    }
-
-    return `${hours}h ${minutes}m`;
+    return formatDurationSeconds(totalSeconds);
   }
 
-  function startEditingTime(sessionId: string, session: TaskSession) {
-    editingSessionId = sessionId;
-    editingField = 'time';
-
-    const start = new Date(session.start_date);
-    const end = session.end_date ? new Date(session.end_date) : new Date();
-
-    const startHours = start.getHours().toString().padStart(2, '0');
-    const startMinutes = start.getMinutes().toString().padStart(2, '0');
-    const endHours = end.getHours().toString().padStart(2, '0');
-    const endMinutes = end.getMinutes().toString().padStart(2, '0');
-
-    editingStartTime = `${startHours}:${startMinutes}`;
-    editingEndTime = `${endHours}:${endMinutes}`;
+  function getTotalHoursForDay(daySessions: TaskSession[]): string {
+    return getTotalDurationLabel(daySessions);
   }
 
-  function startEditingComment(sessionId: string, currentComment: string) {
-    editingSessionId = sessionId;
-    editingField = 'comment';
-    editingValue = currentComment || '';
-  }
-
-  function startEditingIssueKey(session: TaskSession) {
-    currentEditingSession = session;
-    showIssueSelector = true;
-  }
-
-  function cancelEditing() {
-    editingSessionId = null;
-    editingField = null;
-    editingValue = '';
-    editingStartTime = '';
-    editingEndTime = '';
-    showIssueSelector = false;
-    currentEditingSession = null;
-  }
-
-  async function handleIssueSelect(issueKey: string | null) {
-    if (!currentEditingSession) return;
-
-    try {
-      const warnings = await api.updateSession(
-        currentEditingSession.id,
-        currentEditingSession.start_date,
-        currentEditingSession.end_date,
-        issueKey,
-        currentEditingSession.comment || null
-      );
-
-      // Emit event to refresh other views
-      console.log('WeekView (handleIssueSelect) emitting session-updated event for', currentEditingSession.id);
-      await emit('session-updated', { sessionId: currentEditingSession.id });
-
-      showIssueSelector = false;
-      currentEditingSession = null;
-      await loadSessions();
-      if (warnings.length > 0) {
-        alert(`Warning: ${warnings.join('\n')}`);
-      }
-    } catch (e) {
-      console.error('Failed to update issue key:', e);
-      alert(`Error updating issue key: ${e}`);
-    }
-  }
-
-  function handleIssueCancel() {
-    showIssueSelector = false;
-    currentEditingSession = null;
-  }
-
-  async function saveTime(sessionId: string, session: TaskSession) {
-    try {
-      // Get the date from the original session
-      const sessionDate = new Date(session.start_date);
-      const dateStr = sessionDate.toISOString().split('T')[0]; // YYYY-MM-DD
-
-      // Combine date with new times
-      const startDateTime = new Date(`${dateStr}T${editingStartTime}`).toISOString();
-      const endDateTime = editingEndTime
-        ? new Date(`${dateStr}T${editingEndTime}`).toISOString()
-        : null;
-
-      const warnings = await api.updateSession(
-        sessionId,
-        startDateTime,
-        endDateTime,
-        session.issue_key || null,
-        session.comment || null
-      );
-
-      // Emit event to refresh other views
-      console.log('WeekView (saveTime) emitting session-updated event for', sessionId);
-      await emit('session-updated', { sessionId });
-
-      cancelEditing();
-      await loadSessions();
-      if (warnings.length > 0) {
-        alert(`Warning: ${warnings.join('\n')}`);
-      }
-    } catch (e) {
-      console.error('Failed to update time:', e);
-      alert(`Error updating time: ${e}`);
-    }
-  }
-
-  async function saveComment(sessionId: string, session: TaskSession) {
-    try {
-      const warnings = await api.updateSession(
-        sessionId,
-        session.start_date,
-        session.end_date,
-        session.issue_key || null,
-        editingValue || null
-      );
-
-      // Emit event to refresh other views
-      console.log('WeekView (saveComment) emitting session-updated event for', sessionId);
-      await emit('session-updated', { sessionId });
-
-      cancelEditing();
-      await loadSessions();
-      if (warnings.length > 0) {
-        alert(`Warning: ${warnings.join('\n')}`);
-      }
-    } catch (e) {
-      console.error('Failed to update comment:', e);
-      alert(`Error updating comment: ${e}`);
-    }
-  }
-
-  function handleKeyDown(e: KeyboardEvent, sessionId: string, field: string, session: TaskSession) {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (field === 'time') {
-        saveTime(sessionId, session);
-      } else if (field === 'comment') {
-        saveComment(sessionId, session);
-      }
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      cancelEditing();
-    }
-  }
-
-  function isToday(date: Date): boolean {
-    const today = new Date();
-    return date.toDateString() === today.toDateString();
+  function getSessionAriaLabel(session: TaskSession): string {
+    const issue = session.issue_key?.trim() || 'No issue key';
+    const range = formatSessionTimeRange(session, use24Hour);
+    const duration = getSessionDurationLabel(session);
+    const sync = getSyncLabel(getSessionSyncState(session));
+    return `${issue}, ${range}, ${duration}, ${sync}`;
   }
 
   function getSessionPosition(session: TaskSession): { top: string; height: string } {
     const start = new Date(session.start_date);
-    const end = session.end_date ? new Date(session.end_date) : new Date();
-
-    const startMinutes = start.getHours() * 60 + start.getMinutes();
-    const endMinutes = end.getHours() * 60 + end.getMinutes();
-    const duration = endMinutes - startMinutes;
-
-    // Each hour is 60px
-    const top = (startMinutes / 60) * 60;
-    const height = Math.max((duration / 60) * 60, 30); // Minimum 30px height
-
-    return {
-      top: `${top}px`,
-      height: `${height}px`
-    };
+    const end = session.end_date ? new Date(session.end_date) : null;
+    return getSessionBlockPosition(start, end, now, HOUR_HEIGHT);
   }
 
   function getCurrentTimePosition(): string {
-    const now = new Date();
     const minutes = now.getHours() * 60 + now.getMinutes();
-    return `${(minutes / 60) * 60}px`;
+    return `${(minutes / 60) * HOUR_HEIGHT}px`;
   }
 
-  function getTotalHoursForDay(daySessions: TaskSession[]): string {
-    let totalMinutes = 0;
+  function getStartMinutes(session: TaskSession): number {
+    const start = new Date(session.start_date);
+    return start.getHours() * 60 + start.getMinutes();
+  }
 
-    for (const session of daySessions) {
-      const start = new Date(session.start_date);
-      const end = session.end_date ? new Date(session.end_date) : new Date();
-      const durationMinutes = (end.getTime() - start.getTime()) / (1000 * 60);
-      totalMinutes += durationMinutes;
+  function openEditSession(session: TaskSession) {
+    editorSession = session;
+    editorPrefill = null;
+    showEditor = true;
+  }
+
+  function openNewSession(start: Date, end: Date) {
+    editorSession = null;
+    editorPrefill = { start: start.toISOString(), end: end.toISOString() };
+    showEditor = true;
+  }
+
+  function closeEditor() {
+    showEditor = false;
+    editorSession = null;
+    editorPrefill = null;
+  }
+
+  async function handleSessionSaved(saved: TaskSession) {
+    closeEditor();
+    await loadSessions();
+    try {
+      await emit('session-updated', { sessionId: saved.id });
+    } catch (error) {
+      console.error('Failed to broadcast session update:', error);
     }
+  }
 
-    const hours = Math.floor(totalMinutes / 60);
-    const minutes = Math.round(totalMinutes % 60);
-
-    if (hours === 0 && minutes === 0) {
-      return '';
+  function handleDayClick(event: MouseEvent, dayDate: Date) {
+    if (event.button !== 0) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest('.session-block')) {
+      return;
     }
+    const content = event.currentTarget as HTMLElement | null;
+    if (!content) return;
+    const rect = content.getBoundingClientRect();
+    // Keyboard activation has no pointer coordinates; default to working-hours start.
+    const offsetY =
+      event.detail === 0 ? workingHours.start * HOUR_HEIGHT : event.clientY - rect.top;
+    const { start, end } = getSessionRangeFromOffset(offsetY, HOUR_HEIGHT, dayDate);
+    openNewSession(start, end);
+  }
 
-    if (minutes === 0) {
-      return `${hours}h`;
+  function isInputTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isContentEditable) return true;
+    const tag = target.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  }
+
+  function handleCalendarKeyDown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!calendarContainer) return;
+    const active = document.activeElement;
+    if (!(active instanceof Node) || !calendarContainer.contains(active)) return;
+    if (isInputTarget(event.target)) return;
+    if (event.key === '[') {
+      event.preventDefault();
+      shiftWeek(-7);
+    } else if (event.key === ']') {
+      event.preventDefault();
+      shiftWeek(7);
+    } else if (event.key === 't' || event.key === 'T') {
+      event.preventDefault();
+      goToToday();
     }
+  }
 
-    return `${hours}h ${minutes}m`;
+  function focusSessionBlock(sessionId: string) {
+    if (!calendarContainer) return;
+    const buttons = calendarContainer.querySelectorAll<HTMLElement>('.session-block');
+    for (const button of Array.from(buttons)) {
+      if (button.dataset.sessionId === sessionId) {
+        button.focus();
+        return;
+      }
+    }
+  }
+
+  function handleSessionKeyDown(event: KeyboardEvent, session: TaskSession, dayIndex: number) {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    if (isInputTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
+    const targetDayIndex = dayIndex + (event.key === 'ArrowLeft' ? -1 : 1);
+    const targetDay = weekDays[targetDayIndex];
+    if (!targetDay) return;
+    const targetDateKey = targetDay.date.toDateString();
+    const candidates = sessions
+      .filter((candidate) => new Date(candidate.start_date).toDateString() === targetDateKey)
+      .sort((a, b) => getStartMinutes(a) - getStartMinutes(b));
+    if (candidates.length === 0) return;
+    const currentStart = getStartMinutes(session);
+    let best = candidates[0];
+    let bestDiff = Math.abs(getStartMinutes(best) - currentStart);
+    for (const candidate of candidates.slice(1)) {
+      const diff = Math.abs(getStartMinutes(candidate) - currentStart);
+      if (diff < bestDiff) {
+        best = candidate;
+        bestDiff = diff;
+      }
+    }
+    event.preventDefault();
+    focusSessionBlock(best.id);
   }
 
   async function loadSessions() {
@@ -379,24 +398,30 @@
     // the calendar mounted so its scroll position is preserved.
     const initialLoad = calendarContainer === null;
     if (initialLoad) loading = true;
-    const previousScroll = calendarContainer ? calendarContainer.scrollTop : null;
+    const previousScroll =
+      visible && calendarContainer ? calendarContainer.scrollTop : null;
     try {
       const allSessions = await api.getAllSessions();
       activeTimer = await api.getActiveTimer();
       console.log('WeekView - Active timer:', activeTimer);
 
-      const weekEnd = new Date(currentWeekStart);
-      weekEnd.setDate(weekEnd.getDate() + 7);
+      const rangeStart = getWeekStart(currentWeekStart, firstDayOfWeek);
+      const rangeEnd = new Date(rangeStart);
+      rangeEnd.setDate(rangeEnd.getDate() + 7);
 
       sessions = allSessions.filter(s => {
         const startDate = new Date(s.start_date);
-        return startDate >= currentWeekStart && startDate < weekEnd;
+        return startDate >= rangeStart && startDate < rangeEnd;
       });
     } catch (error) {
       console.error('Failed to load sessions:', error);
     } finally {
       loading = false;
       await tick();
+      if (!visible) {
+        // Apply the pending initial scroll once the view becomes visible.
+        return;
+      }
       if (pendingScroll !== null) {
         applyPendingScroll();
       } else if (previousScroll !== null && calendarContainer) {
@@ -420,71 +445,81 @@
         .catch((error) => console.error('Failed to listen for event:', error));
     };
 
+    // Keep the current-time line in sync with the clock.
+    now = new Date();
+    const ticker = setInterval(() => {
+      now = new Date();
+    }, 60_000);
+
     // Listen for refresh and session-updated events
     register(listen('refresh-data', () => {
-      loadSessions();
+      void loadSessions();
     }));
 
     register(listen('session-updated', () => {
       console.log('WeekView received session-updated event');
-      loadSessions();
+      void loadSessions();
     }));
 
     register(listen('timer-started', () => {
       console.log('WeekView received timer-started event');
-      loadSessions();
+      void loadSessions();
     }));
 
     void loadSessions();
 
-    // Update current time every minute
-    const interval = setInterval(() => {
-      currentTime = new Date();
-    }, 60000);
-
     return () => {
       destroyed = true;
-      clearInterval(interval);
+      clearInterval(ticker);
       for (const cleanup of cleanups) cleanup();
       cleanups.length = 0;
     };
   });
 </script>
 
+<svelte:window onkeydown={handleCalendarKeyDown} />
+
 <div class="week-view">
-  <div class="week-navigation-bar">
-    <div class="week-title">
-      <span class="week-title-text">{getWeekTitle()}</span>
-      {#if getWeekTotalHours()}
-        <span class="week-total-hours">({getWeekTotalHours()})</span>
-      {/if}
-    </div>
-    <div class="drag-spacer" data-tauri-drag-region></div>
-    <button class="btn btn-sm variant-filled today-button" onclick={goToToday}>Today</button>
-    <div class="button-group">
-      <button class="btn btn-sm variant-filled icon-button" onclick={previousWeek} title="Previous Week">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="15 18 9 12 15 6"></polyline>
-        </svg>
+  <div class="week-legend">
+    <span class="legend-hint">Click a block to edit · Click empty time to add · Scroll for more hours</span>
+    <div class="legend-options">
+      <button
+        type="button"
+        class="legend-working-hours"
+        onclick={openWorkingHoursEditor}
+        title="Configure working hours"
+      >
+        <span class="working-hours-swatch" aria-hidden="true"></span>
+        Working hours {formatTime(workingHours.start)}–{formatTime(workingHours.end)}
       </button>
-      <button class="btn btn-sm variant-filled icon-button" onclick={nextWeek} title="Next Week">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="9 18 15 12 9 6"></polyline>
-        </svg>
-      </button>
+      <label class="weekend-toggle" for="week-show-weekends">
+        <input
+          id="week-show-weekends"
+          type="checkbox"
+          checked={showWeekends}
+          onchange={toggleShowWeekends}
+        />
+        Show weekends
+      </label>
     </div>
   </div>
 
   {#if loading}
     <div class="loading">Loading...</div>
   {:else}
-    <div class="calendar-container" bind:this={calendarContainer}>
-      <div class="calendar-grid">
+    <section
+      class="calendar-container"
+      aria-label="Weekly calendar"
+      tabindex="-1"
+      bind:this={calendarContainer}
+      onscroll={handleCalendarScroll}
+    >
+      <div class="calendar-grid" style="--day-columns: {weekDays.length}">
         <!-- Time labels column -->
         <div class="time-column">
           <div class="time-header"></div>
           <div class="time-labels">
-            {#each hours as hour}
+            {#each hours as hour (hour)}
               <div class="time-label">
                 {formatTime(hour)}
               </div>
@@ -494,345 +529,280 @@
         </div>
 
         <!-- Day columns -->
-        {#each Array(7) as _, dayIndex}
-          {const dayDate = $derived(new Date(currentWeekStart.getTime() + dayIndex * 24 * 60 * 60 * 1000))}
-          {const daySessions = $derived(sessions.filter(s => {
-            const sessionDate = new Date(s.start_date);
-            return sessionDate.toDateString() === dayDate.toDateString();
-          }))}
-
+        {#each weekDays as day, dayIndex (day.date.toISOString())}
           <div class="day-column">
-            <div class={{ 'day-header': true, today: isToday(dayDate) }}>
-              <div class="day-name">{dayDate.toLocaleDateString(undefined, { weekday: 'short' })}</div>
-              <div class={{ 'day-date': true, 'today-date': isToday(dayDate) }}>{dayDate.getDate()}</div>
+            <div class={{ 'day-header': true, today: isToday(day.date) }}>
+              <div class="day-name">{day.date.toLocaleDateString(undefined, { weekday: 'short' })}</div>
+              <div class={{ 'day-date': true, 'today-date': isToday(day.date) }}>{day.date.getDate()}</div>
             </div>
 
-            <div class="day-content">
+            <div class="day-content" data-day-index={dayIndex}>
               <!-- Hour grid lines -->
               <div class="hour-lines">
-                {#each hours as hour}
+                {#each hours as hour (hour)}
                   <div class="hour-line"></div>
                 {/each}
               </div>
 
+              <!-- Working-hours band -->
+              <div
+                class="working-hours-band"
+                style="top: {workingHours.start * HOUR_HEIGHT}px; height: {(workingHours.end - workingHours.start) * HOUR_HEIGHT}px"
+                aria-hidden="true"
+              ></div>
+
+              <!-- Empty-space click target (behind session blocks) -->
+              <button
+                type="button"
+                class="day-slot-layer"
+                tabindex="-1"
+                aria-label={`Add session on ${day.date.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}`}
+                onclick={(event) => handleDayClick(event, day.date)}
+              ></button>
+
               <!-- Current time indicator -->
-              {#if isToday(dayDate)}
+              {#if isToday(day.date)}
                 <div class="current-time-line" style="top: {getCurrentTimePosition()}"></div>
               {/if}
 
               <!-- Sessions -->
               <div class="sessions-container">
-                {#each daySessions as session}
+                {#each day.daySessions as session (session.id)}
                   {const pos = $derived(getSessionPosition(session))}
-                  <div
-                    class={{ 'session-block': true, 'in-progress': session.in_progress, editing: editingSessionId === session.id }}
+                  {const syncState = $derived(getSessionSyncState(session))}
+                  <button
+                    type="button"
+                    class={{ 'session-block': true, 'in-progress': session.in_progress }}
                     style="top: {pos.top}; height: {pos.height}"
+                    data-session-id={session.id}
+                    tabindex="0"
+                    aria-label={getSessionAriaLabel(session)}
+                    onclick={(event) => {
+                      event.stopPropagation();
+                      openEditSession(session);
+                    }}
+                    onkeydown={(event) => handleSessionKeyDown(event, session, dayIndex)}
                   >
-                    <div class="session-content">
-                      <div class="session-tags">
+                    <span class="session-content">
+                      <span class="session-tags">
                         {#if session.issue_key}
-                          {const colors = $derived(getTagColor(session.issue_key))}
-                          <span
-                            class="session-tag editable"
-                            style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow}; cursor: pointer;"
-                            onclick={() => startEditingIssueKey(session)}
-                            onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
-                            role="button"
-                            tabindex="0"
-                          >
+                          <span class="session-tag" style={getTagStyle(session.issue_key, activeTheme)}>
                             {session.issue_key}
                           </span>
                         {:else}
-                          <span
-                            class="session-tag no-issue-tag"
-                            onclick={() => startEditingIssueKey(session)}
-                            onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session)}
-                            role="button"
-                            tabindex="0"
-                          >
-                            + Issue
-                          </span>
+                          <span class="session-tag no-issue-tag">No issue</span>
                         {/if}
                         {#each session.time_codes as tc}
-                          {const colors = $derived(getTagColor(tc.name))}
-                          <span
-                            class="session-tag"
-                            style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow};"
-                          >
-                            {tc.name}
-                          </span>
+                          <span class="session-tag session-tag-secondary">{tc.name}</span>
                         {/each}
-                      </div>
+                      </span>
 
-                      <!-- Time editing -->
-                      {#if editingSessionId === session.id && editingField === 'time'}
-                        <div class="session-time-edit">
-                          <input
-                            type="text"
-                            bind:value={editingStartTime}
-                            onblur={() => saveTime(session.id, session)}
-                            onkeydown={(e) => handleKeyDown(e, session.id, 'time', session)}
-                            class="time-input-inline"
-                            placeholder="HH:MM"
-                            pattern="[0-2][0-9]:[0-5][0-9]"
-                          />
-                          <span>-</span>
-                          <input
-                            type="text"
-                            bind:value={editingEndTime}
-                            onblur={() => saveTime(session.id, session)}
-                            onkeydown={(e) => handleKeyDown(e, session.id, 'time', session)}
-                            class="time-input-inline"
-                            placeholder="HH:MM"
-                            pattern="[0-2][0-9]:[0-5][0-9]"
-                          />
-                        </div>
-                      {:else}
-                        <div
-                          class="session-time editable"
-                          onclick={() => startEditingTime(session.id, session)}
-                          onkeydown={(e) => e.key === 'Enter' && startEditingTime(session.id, session)}
-                          role="button"
-                          tabindex="0"
-                        >
-                          {new Date(session.start_date).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', hour12: !use24Hour })}
-                          {#if session.end_date}
-                            - {new Date(session.end_date).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', hour12: !use24Hour })}
-                          {/if}
-                        </div>
+                      <span class="session-meta">
+                        <span class="session-time">{formatSessionTimeRange(session, use24Hour)}</span>
+                        <span class="session-duration">{getSessionDurationLabel(session)}</span>
+                      </span>
+
+                      {#if session.comment}
+                        <span class="session-comment">{session.comment}</span>
                       {/if}
 
-                      <!-- Comment editing -->
-                      {#if editingSessionId === session.id && editingField === 'comment'}
-                        <input
-                          type="text"
-                          bind:value={editingValue}
-                          onblur={() => saveComment(session.id, session)}
-                          onkeydown={(e) => handleKeyDown(e, session.id, 'comment', session)}
-                          class="comment-input-inline"
-                          placeholder="Add comment..."
-                        />
-                      {:else}
-                        <div
-                          class="session-comment editable"
-                          onclick={() => startEditingComment(session.id, session.comment || '')}
-                          onkeydown={(e) => e.key === 'Enter' && startEditingComment(session.id, session.comment || '')}
-                          role="button"
-                          tabindex="0"
-                        >
-                          {session.comment || 'Add comment...'}
-                        </div>
-                      {/if}
-
-                      <!-- Sync status badge -->
-                      <div class="sync-status-badge">
-                        {#if session.in_progress}
-                          <span class="sync-icon in-progress" title="Timer in progress">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                              <circle cx="12" cy="12" r="10"/>
-                              <polyline points="12 6 12 12 16 14"/>
-                            </svg>
-                          </span>
-                        {:else if session.synced_to_tracker}
-                          <span class="sync-icon synced" title="Synced to issue tracker">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                              <polyline points="20 6 9 17 4 12"/>
-                            </svg>
-                          </span>
-                        {:else if session.issue_key}
-                          <span class="sync-icon unsynced" title="Not synced">
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                              <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
-                            </svg>
-                          </span>
-                        {/if}
-                      </div>
-                    </div>
-                  </div>
+                      <span class="session-sync" title={getSyncDescription(syncState, session)}>
+                        <span class="sync-dot {syncState}" aria-hidden="true"></span>
+                        <span class="sync-label">{getSyncLabel(syncState)}</span>
+                      </span>
+                    </span>
+                  </button>
                 {/each}
               </div>
             </div>
 
             <!-- Day total footer -->
             <div class="day-footer">
-              <span class="day-total">{getTotalHoursForDay(daySessions) || '0h'}</span>
+              <span class="day-total">{getTotalHoursForDay(day.daySessions) || '0h'}</span>
             </div>
           </div>
         {/each}
       </div>
-    </div>
+    </section>
   {/if}
 
-  <!-- Issue Selector Component -->
-  <IssueSelector
-    show={showIssueSelector}
-    onSelect={handleIssueSelect}
-    onCancel={handleIssueCancel}
+  <SessionEditor
+    show={showEditor}
+    session={editorSession}
+    prefillStart={editorPrefill?.start ?? null}
+    prefillEnd={editorPrefill?.end ?? null}
+    onSaved={(saved) => void handleSessionSaved(saved)}
+    onCancel={closeEditor}
   />
+
+  <Modal
+    show={showWorkingHoursEditor}
+    title="Working hours"
+    description="Choose the hours highlighted in the Week view and used as the initial scroll position."
+    onClose={closeWorkingHoursEditor}
+  >
+    <form
+      class="working-hours-form"
+      onsubmit={(event) => {
+        event.preventDefault();
+        saveWorkingHours();
+      }}
+    >
+      <div class="working-hours-fields">
+        <div class="field">
+          <label for="working-start-hour">Start hour</label>
+          <select
+            id="working-start-hour"
+            class="select"
+            value={workingStartInput}
+            onchange={(event) => {
+              workingStartInput = Number((event.currentTarget as HTMLSelectElement).value);
+            }}
+          >
+            {#each START_HOUR_OPTIONS as hour (hour)}
+              <option value={hour}>{formatTime(hour)}</option>
+            {/each}
+          </select>
+        </div>
+        <div class="field">
+          <label for="working-end-hour">End hour</label>
+          <select
+            id="working-end-hour"
+            class="select"
+            value={workingEndInput}
+            onchange={(event) => {
+              workingEndInput = Number((event.currentTarget as HTMLSelectElement).value);
+            }}
+          >
+            {#each END_HOUR_OPTIONS as hour (hour)}
+              <option value={hour}>{formatTime(hour)}</option>
+            {/each}
+          </select>
+        </div>
+      </div>
+      {#if workingHoursError}
+        <p class="form-error" role="alert">{workingHoursError}</p>
+      {/if}
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick={closeWorkingHoursEditor}>Cancel</button>
+        <button type="submit" class="btn btn-primary">Save working hours</button>
+      </div>
+    </form>
+  </Modal>
 </div>
 
 <style>
   .week-view {
-    height: 100vh;
+    flex: 1;
+    height: 100%;
+    min-height: 0;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     background: var(--bg-primary);
   }
 
-  .week-navigation-bar {
+  .week-legend {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     justify-content: space-between;
-    align-items: center;
-    height: 52px; /* macOS titlebar height */
-    padding-left: 68px; /* Space for traffic lights */
-    padding-right: 20px;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.1);
+    gap: var(--space-1) var(--space-4);
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    flex-shrink: 0;
   }
 
-  .week-title {
-    position: absolute;
-    left: 100px; /* Position just after traffic lights */
+  .legend-options {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+
+  .legend-working-hours {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    white-space: nowrap;
+    padding: var(--space-1) var(--space-2);
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .legend-working-hours:hover {
+    background: var(--surface-hover);
+    border-color: var(--border);
+    color: var(--text);
+  }
+
+  .legend-working-hours:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .working-hours-form {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 0;
-    user-select: none;
-    pointer-events: none; /* Allow dragging through the title */
+    flex-direction: column;
+    gap: var(--space-3);
   }
 
-  .week-title-text {
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--text-primary);
+  .working-hours-fields {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-3);
   }
 
-  .week-total-hours {
-    font-size: 11px;
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .field label {
+    font-size: var(--text-sm);
     font-weight: 500;
-    color: var(--text-secondary);
+    color: var(--text-muted);
   }
 
-  .drag-spacer {
-    flex: 1;
-    height: 100%;
+  .form-error {
+    margin: 0;
+    color: var(--danger);
+    font-size: var(--text-sm);
   }
 
-  .button-group {
+  .modal-actions {
     display: flex;
-    gap: 2px;
+    justify-content: flex-end;
+    gap: var(--space-2);
+  }
+
+  .weekend-toggle {
+    display: inline-flex;
     align-items: center;
+    gap: var(--space-1);
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
   }
 
-  /* Today button styling */
-  .week-navigation-bar :global(button.today-button) {
-    height: 28px !important;
-    padding: 0 16px !important;
-    font-size: 13px !important;
-    font-weight: 500 !important;
-    border-radius: 14px !important;
-    border: none !important;
-    transition: all 0.1s ease !important;
-    margin-right: 12px !important;
+  .weekend-toggle input {
+    margin: 0;
   }
 
-  /* Icon button styling (arrows) */
-  .week-navigation-bar :global(button.icon-button) {
-    width: 32px !important;
-    height: 32px !important;
-    padding: 0 !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    border-radius: 50% !important;
-    border: none !important;
-    transition: all 0.1s ease !important;
-    min-width: unset !important;
-  }
-
-  .week-navigation-bar :global(button.icon-button svg) {
-    width: 18px !important;
-    height: 18px !important;
-  }
-
-  @media (prefers-color-scheme: light) {
-    .week-navigation-bar {
-      background-color: #ececec;
-    }
-
-    /* Today button */
-    .week-navigation-bar :global(button.today-button) {
-      background: rgba(0, 0, 0, 0.04) !important;
-      color: #000000 !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.15), inset 0 0 1px rgba(0, 0, 0, 0.1) !important;
-    }
-
-    .week-navigation-bar :global(button.today-button:hover) {
-      background: rgba(0, 0, 0, 0.08) !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.2), inset 0 0 1px rgba(0, 0, 0, 0.15) !important;
-    }
-
-    .week-navigation-bar :global(button.today-button:active) {
-      background: rgba(0, 0, 0, 0.12) !important;
-      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.25), inset 0 0 1px rgba(0, 0, 0, 0.2) !important;
-    }
-
-    /* Icon buttons */
-    .week-navigation-bar :global(button.icon-button) {
-      background: rgba(0, 0, 0, 0.04) !important;
-      color: #000000 !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.15), inset 0 0 1px rgba(0, 0, 0, 0.1) !important;
-    }
-
-    .week-navigation-bar :global(button.icon-button:hover) {
-      background: rgba(0, 0, 0, 0.08) !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.2), inset 0 0 1px rgba(0, 0, 0, 0.15) !important;
-    }
-
-    .week-navigation-bar :global(button.icon-button:active) {
-      background: rgba(0, 0, 0, 0.12) !important;
-      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.25), inset 0 0 1px rgba(0, 0, 0, 0.2) !important;
-    }
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .week-navigation-bar {
-      background-color: #323232;
-      border-bottom-color: rgba(255, 255, 255, 0.1);
-    }
-
-    /* Today button */
-    .week-navigation-bar :global(button.today-button) {
-      background: rgba(0, 0, 0, 0.25) !important;
-      color: #ffffff !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.4), inset 0 0 1px rgba(0, 0, 0, 0.3) !important;
-    }
-
-    .week-navigation-bar :global(button.today-button:hover) {
-      background: rgba(0, 0, 0, 0.3) !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5), inset 0 0 1px rgba(0, 0, 0, 0.4) !important;
-    }
-
-    .week-navigation-bar :global(button.today-button:active) {
-      background: rgba(0, 0, 0, 0.4) !important;
-      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.6), inset 0 0 1px rgba(0, 0, 0, 0.5) !important;
-    }
-
-    /* Icon buttons */
-    .week-navigation-bar :global(button.icon-button) {
-      background: rgba(0, 0, 0, 0.25) !important;
-      color: #ffffff !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.4), inset 0 0 1px rgba(0, 0, 0, 0.3) !important;
-    }
-
-    .week-navigation-bar :global(button.icon-button:hover) {
-      background: rgba(0, 0, 0, 0.3) !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5), inset 0 0 1px rgba(0, 0, 0, 0.4) !important;
-    }
-
-    .week-navigation-bar :global(button.icon-button:active) {
-      background: rgba(0, 0, 0, 0.4) !important;
-      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.6), inset 0 0 1px rgba(0, 0, 0, 0.5) !important;
-    }
+  .working-hours-swatch {
+    width: 14px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--accent-soft);
+    border: 1px solid var(--border);
   }
 
   .loading {
@@ -846,12 +816,18 @@
   .calendar-container {
     flex: 1;
     overflow: auto;
+    min-height: 0;
+    min-width: 0;
     background: var(--bg-primary);
+  }
+
+  .calendar-container:focus {
+    outline: none;
   }
 
   .calendar-grid {
     display: grid;
-    grid-template-columns: 60px repeat(7, 1fr);
+    grid-template-columns: 60px repeat(var(--day-columns, 7), minmax(0, 1fr));
     min-height: 100%;
   }
 
@@ -894,7 +870,7 @@
     display: flex;
     align-items: flex-start;
     justify-content: flex-end;
-    padding: 0 8px;
+    padding: 0 var(--space-2);
     font-size: 11px;
     color: var(--text-secondary);
     transform: translateY(-8px);
@@ -905,6 +881,7 @@
     border-right: 1px solid var(--border-color);
     display: flex;
     flex-direction: column;
+    min-width: 0;
   }
 
   .day-column:last-child {
@@ -916,7 +893,7 @@
     bottom: 0;
     background: var(--bg-secondary);
     border-top: 1px solid var(--border-color);
-    padding: 8px;
+    padding: var(--space-2);
     display: flex;
     justify-content: center;
     align-items: center;
@@ -925,7 +902,7 @@
   }
 
   .day-total {
-    font-size: 13px;
+    font-size: var(--text-sm);
     font-weight: 600;
     color: var(--text-primary);
   }
@@ -962,14 +939,14 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 16px;
+    font-size: var(--text-lg);
     font-weight: 400;
     border-radius: 50%;
   }
 
   .day-date.today-date {
-    background: #007aff;
-    color: white;
+    background: var(--accent);
+    color: var(--on-accent);
     font-weight: 600;
   }
 
@@ -977,6 +954,7 @@
     position: relative;
     height: calc(24 * 60px); /* 24 hours * 60px per hour */
     flex: 1;
+    cursor: pointer;
   }
 
   /* Hour grid lines */
@@ -987,11 +965,45 @@
     right: 0;
     height: 100%;
     pointer-events: none;
+    z-index: 1;
   }
 
   .hour-line {
     height: 60px;
     border-bottom: 1px solid var(--border-color);
+  }
+
+  /* Working-hours band (07:00–19:00) */
+  .working-hours-band {
+    position: absolute;
+    left: 0;
+    right: 0;
+    background: var(--accent-soft);
+    opacity: 0.4;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .day-slot-layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    z-index: 0;
+  }
+
+  .day-slot-layer:active {
+    transform: none;
+  }
+
+  .day-slot-layer:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   /* Current time indicator */
@@ -1000,7 +1012,7 @@
     left: 0;
     right: 0;
     height: 2px;
-    background: #ff3b30;
+    background: var(--danger);
     z-index: 5;
     pointer-events: none;
   }
@@ -1012,7 +1024,7 @@
     top: -3px;
     width: 8px;
     height: 8px;
-    background: #ff3b30;
+    background: var(--danger);
     border-radius: 50%;
   }
 
@@ -1020,34 +1032,60 @@
   .sessions-container {
     position: absolute;
     top: 0;
-    left: 4px;
-    right: 4px;
+    left: var(--space-1);
+    right: var(--space-1);
     height: 100%;
+    pointer-events: none;
+    z-index: 2;
   }
 
   .session-block {
     position: absolute;
     left: 0;
     right: 0;
-    background: rgba(0, 122, 255, 0.15);
-    border-left: 3px solid #007aff;
-    border-radius: 4px;
-    padding: 4px 8px;
+    width: 100%;
+    display: block;
+    margin: 0;
+    padding: var(--space-1) var(--space-2);
+    background: var(--accent-soft);
+    color: var(--text-primary);
+    border: none;
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius-sm);
+    font: inherit;
+    text-align: left;
     overflow: hidden;
-    transition: background 0.15s;
+    pointer-events: auto;
+    cursor: pointer;
+    transition: box-shadow 150ms ease, background-color 150ms ease;
+    z-index: 2;
   }
 
-  .session-block.editing {
-    background: rgba(0, 122, 255, 0.25);
-    z-index: 10;
+  .session-block:hover {
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+
+  .session-block:active {
+    transform: none;
+  }
+
+  .session-block:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 3px var(--focus-ring);
+    z-index: 6;
   }
 
   .session-block.in-progress {
-    background: rgba(255, 149, 0, 0.15);
-    border-left-color: #ff9500;
+    background: var(--warning-soft);
+    border-left-color: var(--warning);
   }
 
   .session-content {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
     font-size: 11px;
     line-height: 1.3;
   }
@@ -1056,83 +1094,54 @@
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
-    margin-bottom: 4px;
   }
 
   .session-tag {
     display: inline-flex;
     align-items: center;
-    padding: 2px 8px;
-    border-radius: 10px;
+    justify-content: center;
+    min-height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border);
     font-size: 10px;
-    font-weight: 500;
-    border: none;
+    font-weight: 600;
     max-width: 100px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    line-height: 1.4;
+    line-height: 1;
+  }
+
+  .session-tag-secondary {
+    background: transparent;
+    color: var(--text-muted);
+  }
+
+  .no-issue-tag {
+    background: transparent;
+    color: var(--text-muted);
+  }
+
+  .session-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px;
   }
 
   .session-time {
     font-weight: 600;
     color: var(--text-primary);
-    margin-bottom: 2px;
+    white-space: nowrap;
   }
 
-  .session-time.editable,
-  .session-comment.editable {
-    cursor: pointer;
-    border-radius: 3px;
-    padding: 1px 2px;
-    transition: background 0.1s;
-  }
-
-  .session-time.editable:hover,
-  .session-comment.editable:hover {
-    background: rgba(0, 122, 255, 0.1);
-  }
-
-  .session-time-edit {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin-bottom: 2px;
-  }
-
-  .time-input-inline {
-    width: 45px;
-    padding: 2px 4px;
-    border: none;
-    border-radius: 3px;
+  .session-duration {
     font-size: 10px;
-    font-weight: 600;
-    font-family: 'SF Mono', Monaco, 'Courier New', monospace;
-    background: rgba(0, 122, 255, 0.15);
-    color: var(--text-primary);
-    text-align: center;
-  }
-
-  .time-input-inline:focus {
-    outline: none;
-    background: rgba(0, 122, 255, 0.25);
-    box-shadow: inset 0 0 0 1px #007aff;
-  }
-
-  .comment-input-inline {
-    width: 100%;
-    padding: 2px 4px;
-    border: none;
-    border-radius: 3px;
-    font-size: 10px;
-    background: rgba(0, 122, 255, 0.15);
-    color: var(--text-primary);
-  }
-
-  .comment-input-inline:focus {
-    outline: none;
-    background: rgba(0, 122, 255, 0.25);
-    box-shadow: inset 0 0 0 1px #007aff;
+    color: var(--text-secondary);
+    white-space: nowrap;
   }
 
   .session-comment {
@@ -1142,91 +1151,52 @@
     text-overflow: ellipsis;
     display: -webkit-box;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     -webkit-box-orient: vertical;
   }
 
-  .no-issue-tag {
-    font-size: 9px;
-    padding: 2px 6px;
-    cursor: pointer;
-    opacity: 0.7;
-  }
-
-  @media (prefers-color-scheme: light) {
-    .no-issue-tag {
-      background: rgba(0, 0, 0, 0.04);
-      color: #666666;
-      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12), inset 0 0 1px rgba(0, 0, 0, 0.08);
-    }
-
-    .no-issue-tag:hover {
-      background: rgba(0, 0, 0, 0.08);
-      opacity: 1;
-    }
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .no-issue-tag {
-      background: rgba(255, 255, 255, 0.08);
-      color: #999999;
-      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3), inset 0 0 1px rgba(0, 0, 0, 0.2);
-    }
-
-    .no-issue-tag:hover {
-      background: rgba(255, 255, 255, 0.12);
-      opacity: 1;
-    }
-  }
-
-  /* Sync status badge */
-  .sync-status-badge {
-    position: absolute;
-    bottom: 4px;
-    right: 4px;
-    font-size: 10px;
-    opacity: 0.8;
-  }
-
-  .sync-status-badge .sync-icon {
-    display: inline-flex;
+  .session-sync {
+    display: flex;
     align-items: center;
-    justify-content: center;
+    gap: 4px;
+    min-width: 0;
   }
 
-  .sync-status-badge .sync-icon svg {
-    display: block;
+  .sync-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-faint);
   }
 
-  .sync-status-badge .sync-icon.synced {
-    color: #666;
-    opacity: 0.8;
+  .sync-dot.in-jira {
+    background: var(--success);
   }
 
-  .sync-status-badge .sync-icon.unsynced {
-    color: #888;
-    opacity: 0.7;
-    animation: pulse 2s ease-in-out infinite;
+  .sync-dot.draft {
+    background: var(--warning);
   }
 
-  .sync-status-badge .sync-icon.in-progress {
-    color: #555;
-    opacity: 0.7;
+  .sync-dot.needs_attention {
+    background: var(--danger);
   }
 
-  /* Conflict state - to be implemented when conflict detection is added */
-  /* .sync-status-badge .sync-icon.conflict {
-    color: #d32f2f;
-    opacity: 1;
-    cursor: pointer;
+  .sync-dot.active {
+    background: var(--accent);
   }
 
-  .sync-status-badge .sync-icon.conflict:hover {
-    opacity: 0.8;
-  } */
-
-  @keyframes pulse {
-    0%, 100% { opacity: 0.7; }
-    50% { opacity: 0.4; }
+  .sync-label {
+    font-size: 10px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    .session-block {
+      transition: none;
+    }
+  }
 </style>
