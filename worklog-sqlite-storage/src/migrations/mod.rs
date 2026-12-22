@@ -1,10 +1,11 @@
 //! Database migration module
 //!
 //! This module handles database schema versioning and migrations:
-//! - Schema v2: Jira-canonical mirror/draft model
-//! - Legacy v1 (separate `worklog`/`timer` tables) migrates directly to v2
-//! - Fresh databases are created at v2
-//! - Explicit schema versions other than 2 (dev-only intermediates) are rejected
+//! - Schema v3: Jira-canonical mirror/draft model with hidden reasons
+//! - Legacy v1 (separate `worklog`/`timer` tables) migrates directly to the current schema
+//! - v2 databases gain the `hidden_reason` column
+//! - Fresh databases are created at the current schema
+//! - Unknown explicit schema versions (dev-only intermediates) are rejected
 
 use chrono::Local;
 use log::{debug, info};
@@ -15,7 +16,7 @@ use worklog_core::WorklogError;
 pub mod v1_to_v2;
 
 /// Current schema version
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 /// Initialize or upgrade the database schema
 ///
@@ -48,12 +49,16 @@ pub fn initialize_or_migrate(conn: &mut Connection) -> Result<(), WorklogError> 
 
     match current_version {
         0 => {
-            info!("Creating fresh v2 schema");
+            info!("Creating fresh schema");
             create_v2_schema(&tx)?;
         }
         1 => {
-            info!("Migrating legacy v1 schema to v2 (mirror/draft model)");
+            info!("Migrating legacy v1 schema to current schema (mirror/draft model)");
             v1_to_v2::migrate(&tx)?;
+        }
+        2 => {
+            info!("Migrating schema v2 to v3 (hidden reasons)");
+            migrate_v2_to_v3(&tx)?;
         }
         other => {
             return Err(unsupported_version_error(other));
@@ -75,8 +80,8 @@ pub fn initialize_or_migrate(conn: &mut Connection) -> Result<(), WorklogError> 
 /// - `0` when there is no `schema_version` table and no legacy `worklog` table (fresh DB)
 /// - the stored version when a `schema_version` table exists
 ///
-/// An explicit version other than `CURRENT_SCHEMA_VERSION` is rejected with a clear
-/// message telling the user to delete their dev database.
+/// Explicit versions other than 2 or `CURRENT_SCHEMA_VERSION` are rejected with a
+/// clear message telling the user to delete their dev database.
 ///
 /// # Errors
 /// Returns `WorklogError::StorageError` if the version cannot be read or is unsupported.
@@ -105,7 +110,7 @@ pub fn schema_version(conn: &Connection) -> Result<i32, WorklogError> {
         .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
         .map_err(|e| WorklogError::StorageError(e.to_string()))?;
 
-    if version != CURRENT_SCHEMA_VERSION {
+    if version != CURRENT_SCHEMA_VERSION && version != 2 {
         return Err(unsupported_version_error(version));
     }
 
@@ -153,6 +158,7 @@ pub(crate) fn create_v2_schema(conn: &Connection) -> Result<(), WorklogError> {
             tags TEXT DEFAULT '[]',
             provider_worklog_id TEXT,
             hidden_at DATETIME,
+            hidden_reason TEXT,
             created_at DATETIME NOT NULL,
             updated_at DATETIME NOT NULL
         )
@@ -205,26 +211,47 @@ pub(crate) fn create_v2_schema(conn: &Connection) -> Result<(), WorklogError> {
     Ok(())
 }
 
-/// Create a backup of the database before migration
+/// Upgrade v2 databases by adding the `hidden_reason` column.
+fn migrate_v2_to_v3(conn: &Transaction) -> Result<(), WorklogError> {
+    conn.execute("ALTER TABLE worklogs ADD COLUMN hidden_reason TEXT", [])
+        .map_err(|e| WorklogError::StorageError(e.to_string()))?;
+    Ok(())
+}
+
+/// Create a consistent online backup of the database.
 ///
-/// Backup filename: `database_name.backup.YYYY-MM-DD_HH-MM-SS.db`.
-/// Returns the backup path, or `None` when there is no database file yet.
-#[allow(clippy::missing_panics_doc, clippy::missing_errors_doc)]
+/// Uses `SQLite`'s `VACUUM INTO`, which snapshots committed data (including
+/// rows still in the WAL) through a fresh connection instead of copying the
+/// database file. Backup filename:
+/// `database_name.backup.YYYY-MM-DD_HH-MM-SS.mmm.db` (with a numeric suffix if
+/// that name already exists). Returns the backup path, or `None` when there is
+/// no database file yet.
+#[allow(clippy::missing_errors_doc)]
 pub fn create_backup(db_path: &Path) -> Result<Option<PathBuf>, WorklogError> {
     if !db_path.exists() {
         debug!("No database to backup");
         return Ok(None);
     }
 
-    let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let backup_path = db_path.with_file_name(format!(
-        "{}.backup.{}.db",
-        db_path.file_stem().unwrap().to_str().unwrap(),
-        timestamp
-    ));
+    let stem = db_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| WorklogError::StorageError("Invalid database path".to_string()))?;
+    let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S%.3f");
+    let mut backup_path = db_path.with_file_name(format!("{stem}.backup.{timestamp}.db"));
+    let mut suffix = 1_u32;
+    while backup_path.exists() {
+        backup_path = db_path.with_file_name(format!("{stem}.backup.{timestamp}-{suffix}.db"));
+        suffix += 1;
+    }
 
     info!("Creating backup: {}", backup_path.display());
-    std::fs::copy(db_path, &backup_path)
+    let conn = Connection::open(db_path).map_err(|e| {
+        WorklogError::StorageError(format!("Failed to open database for backup: {e}"))
+    })?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let target = backup_path.to_string_lossy().into_owned();
+    conn.execute("VACUUM INTO ?1", params![target])
         .map_err(|e| WorklogError::StorageError(format!("Failed to create backup: {e}")))?;
 
     Ok(Some(backup_path))

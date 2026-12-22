@@ -6,7 +6,7 @@ use worklog_core::{WorklogEntry, WorklogResult};
 
 const SELECT_COLUMNS: &str = "id, issue_key, started_at, stopped_at, time_spent_seconds, \
                               comment, tags, provider_worklog_id, hidden_at, created_at, \
-                              updated_at";
+                              updated_at, hidden_reason";
 
 pub(crate) struct WorklogRepository {
     connection: Arc<Mutex<Connection>>,
@@ -45,6 +45,7 @@ impl WorklogRepository {
             hidden_at: row.get(8)?,
             created_at: row.get(9)?,
             updated_at: row.get(10)?,
+            hidden_reason: row.get(11)?,
         })
     }
 }
@@ -67,8 +68,8 @@ impl worklog_core::WorklogRepository for WorklogRepository {
             conn.execute(
                 "INSERT INTO worklogs (id, issue_key, started_at, stopped_at, time_spent_seconds,
                                       comment, tags, provider_worklog_id, hidden_at,
-                                      created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                      created_at, updated_at, hidden_reason)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     &id,
                     entry.issue_key,
@@ -81,6 +82,7 @@ impl worklog_core::WorklogRepository for WorklogRepository {
                     entry.hidden_at,
                     entry.created_at,
                     entry.updated_at,
+                    entry.hidden_reason,
                 ],
             )
             .map_err(Self::to_worklog_error)?;
@@ -102,7 +104,8 @@ impl worklog_core::WorklogRepository for WorklogRepository {
             conn.execute(
                 "UPDATE worklogs SET issue_key = ?, started_at = ?, stopped_at = ?,
                                      time_spent_seconds = ?, comment = ?, tags = ?,
-                                     provider_worklog_id = ?, hidden_at = ?, updated_at = ?
+                                     provider_worklog_id = ?, hidden_at = ?, updated_at = ?,
+                                     hidden_reason = ?
                  WHERE id = ?",
                 params![
                     entry.issue_key,
@@ -114,6 +117,7 @@ impl worklog_core::WorklogRepository for WorklogRepository {
                     entry.provider_worklog_id,
                     entry.hidden_at,
                     entry.updated_at,
+                    entry.hidden_reason,
                     entry.id.as_deref().ok_or_else(|| {
                         worklog_core::WorklogError::ValidationError("Entry has no ID".to_string())
                     })?,
@@ -334,8 +338,26 @@ impl worklog_core::WorklogRepository for WorklogRepository {
             let conn = conn.lock().map_err(|_| Self::lock_error())?;
             let now = Local::now();
             conn.execute(
-                "UPDATE worklogs SET hidden_at = ?, updated_at = ? WHERE id = ?",
-                params![now, now, id],
+                "UPDATE worklogs SET hidden_at = ?, hidden_reason = ?, updated_at = ? WHERE id = ?",
+                params![now, worklog_core::domain::HIDDEN_REASON_LOCAL, now, id],
+            )
+            .map_err(Self::to_worklog_error)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| worklog_core::WorklogError::StorageError(format!("Task join error: {e}")))?
+    }
+
+    async fn mark_remote_deleted(&self, id: &str) -> WorklogResult<()> {
+        let id = id.to_string();
+        let conn = self.connection.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| Self::lock_error())?;
+            let now = Local::now();
+            conn.execute(
+                "UPDATE worklogs SET hidden_at = ?1, hidden_reason = ?2, updated_at = ?1 WHERE id = ?3",
+                params![now, worklog_core::domain::HIDDEN_REASON_REMOTE_DELETED, id],
             )
             .map_err(Self::to_worklog_error)?;
             Ok(())
@@ -352,7 +374,7 @@ impl worklog_core::WorklogRepository for WorklogRepository {
             let conn = conn.lock().map_err(|_| Self::lock_error())?;
             let now = Local::now();
             conn.execute(
-                "UPDATE worklogs SET hidden_at = NULL, updated_at = ? WHERE id = ?",
+                "UPDATE worklogs SET hidden_at = NULL, hidden_reason = NULL, updated_at = ? WHERE id = ?",
                 params![now, id],
             )
             .map_err(Self::to_worklog_error)?;
@@ -411,6 +433,11 @@ mod tests {
             tags: vec!["tag".to_string()],
             provider_worklog_id: provider.map(str::to_string),
             hidden_at: if hidden { Some(updated) } else { None },
+            hidden_reason: if hidden {
+                Some(worklog_core::domain::HIDDEN_REASON_LOCAL.to_string())
+            } else {
+                None
+            },
             created_at: started - Duration::hours(2),
             updated_at: updated,
         }

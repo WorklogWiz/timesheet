@@ -69,6 +69,9 @@ pub trait WorklogRepository: Send + Sync {
     /// Hide an entry locally (never propagated to remote)
     async fn hide(&self, id: &str) -> WorklogResult<()>;
 
+    /// Mark an entry hidden because its remote worklog was deleted or is gone
+    async fn mark_remote_deleted(&self, id: &str) -> WorklogResult<()>;
+
     /// Restore a locally hidden entry
     async fn unhide(&self, id: &str) -> WorklogResult<()>;
 

@@ -89,15 +89,17 @@ impl WorklogService {
         Ok(entry)
     }
 
-    /// Stops the currently active timer and syncs to issue tracker
+    /// Stops the currently active timer, saving it as a local draft.
     ///
-    /// Sets `stopped_at` to the provided time, calculates `time_spent_seconds`,
-    /// and automatically syncs to the configured issue tracker if the entry has an issue key.
+    /// Sets `stopped_at` to the provided time and calculates
+    /// `time_spent_seconds`. Stopping never talks to the issue tracker:
+    /// completed drafts are uploaded only through an explicit push/sync.
     ///
     /// # Arguments
     ///
     /// * `stopped_at` - When the timer stopped
-    /// * `comment` - Optional comment to set (overrides existing comment if provided)
+    /// * `comment` - Optional comment override. `Some("")` (or whitespace)
+    ///   clears the existing comment; `None` leaves it unchanged.
     ///
     /// # Returns
     ///
@@ -109,9 +111,6 @@ impl WorklogService {
     /// - No active timer exists
     /// - Timer duration is too small (< 60 seconds)
     /// - Repository operations fail
-    ///
-    /// Note: If syncing to the issue tracker fails, a warning is logged but the operation
-    /// succeeds. The entry will be marked as unsynced and can be synced later.
     pub async fn stop_active_timer(
         &self,
         stopped_at: DateTime<Local>,
@@ -141,50 +140,23 @@ impl WorklogService {
         // Stop the timer
         entry.stop(stopped_at);
 
-        // Update comment if provided
+        // Update or clear the comment if an override was provided.
         if let Some(new_comment) = comment {
-            entry.set_comment(Some(new_comment));
+            if new_comment.trim().is_empty() {
+                entry.set_comment(None);
+            } else {
+                entry.set_comment(Some(new_comment));
+            }
         }
 
-        // Save the stopped entry to local DB
+        // Save the stopped entry to local DB as a draft. Upload is explicit.
         self.repository.update(&entry).await?;
 
         info!(
-            "Stopped timer {} - Duration: {:?}",
+            "Stopped timer {} - Duration: {:?} (saved locally)",
             entry.id.as_ref().unwrap_or(&"unknown".to_string()),
             entry.duration()
         );
-
-        // Best-effort upload for stopped drafts that have an issue key.
-        // On failure the entry stays a local draft.
-        if entry.is_draft() && entry.issue_key.is_some() {
-            match self.issue_tracker.sync_worklog(&entry).await {
-                Ok(provider_id) => {
-                    debug!(
-                        "Synced stopped timer {} to issue tracker with ID: {}",
-                        entry.id.as_deref().unwrap_or("unknown"),
-                        provider_id
-                    );
-
-                    // Link the local row to the Jira worklog; keep local times/comment.
-                    entry.provider_worklog_id = Some(provider_id);
-
-                    if let Err(e) = self.repository.update(&entry).await {
-                        log::error!("Failed to update provider ID for worklog: {e}");
-                    } else {
-                        info!("Worklog synced to issue tracker successfully");
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Failed to sync worklog to issue tracker: {e}. Entry saved locally as a draft and can be uploaded later."
-                    );
-                    // Don't fail the operation - entry is saved locally as a draft
-                }
-            }
-        } else {
-            debug!("Entry cannot be synced (no issue key or not a draft)");
-        }
 
         Ok(entry)
     }
@@ -559,6 +531,7 @@ mod tests {
     use super::*;
     use crate::traits::{MockIssueTrackerClient, MockWorklogRepository};
     use mockall::predicate::*;
+    use std::sync::Mutex as StdMutex;
 
     // Helper to create a test worklog entry
     fn create_test_entry(
@@ -582,6 +555,7 @@ mod tests {
             }),
             provider_worklog_id: None,
             hidden_at: None,
+            hidden_reason: None,
             created_at: started_at,
             updated_at: started_at,
         }
@@ -676,16 +650,11 @@ mod tests {
             .expect_find_active()
             .times(1)
             .returning(move || Ok(Some(active_clone.clone())));
-        mock_repo
-            .expect_update()
-            .times(2) // Once for stopping, once for sync status
-            .returning(|_| Ok(()));
+        mock_repo.expect_update().times(1).returning(|_| Ok(()));
 
         let mut mock_tracker = MockIssueTrackerClient::new();
-        mock_tracker
-            .expect_sync_worklog()
-            .times(1)
-            .returning(|_| Ok("provider-123".to_string()));
+        // Stopping must never upload automatically; uploads are explicit.
+        mock_tracker.expect_sync_worklog().times(0);
 
         let service = WorklogService::new(Arc::new(mock_repo), Arc::new(mock_tracker));
 
@@ -697,6 +666,8 @@ mod tests {
         assert_eq!(result.stopped_at, Some(stop_time));
         assert_eq!(result.comment, Some("Completed".to_string()));
         assert!(!result.is_active());
+        assert!(result.provider_worklog_id.is_none());
+        assert!(result.is_draft());
     }
 
     #[tokio::test]
@@ -740,35 +711,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stop_active_timer_sync_failure_still_saves() {
+    async fn test_stop_active_timer_saves_local_draft_without_tracker_calls() {
         let start_time = Local::now() - Duration::minutes(65);
         let stop_time = Local::now();
         let active_entry = create_test_entry(Some("active-id"), Some("PROJ-1"), start_time, None);
         let active_clone = active_entry.clone();
+        let stored = Arc::new(StdMutex::new(None));
 
         let mut mock_repo = MockWorklogRepository::new();
         mock_repo
             .expect_find_active()
             .times(1)
             .returning(move || Ok(Some(active_clone.clone())));
-        mock_repo
-            .expect_update()
-            .times(1) // Only once for stopping (no sync update)
-            .returning(|_| Ok(()));
+        let capture = stored.clone();
+        mock_repo.expect_update().times(1).returning(move |entry| {
+            *capture.lock().unwrap() = Some(entry.clone());
+            Ok(())
+        });
 
         let mut mock_tracker = MockIssueTrackerClient::new();
-        mock_tracker
-            .expect_sync_worklog()
-            .times(1)
-            .returning(|_| Err(WorklogError::IssueTrackerError("Network error".to_string())));
+        mock_tracker.expect_sync_worklog().times(0);
 
         let service = WorklogService::new(Arc::new(mock_repo), Arc::new(mock_tracker));
 
-        // Should succeed even though sync failed (sync failure is logged, not propagated)
         let result = service.stop_active_timer(stop_time, None).await.unwrap();
 
         assert!(!result.is_active());
-        assert_eq!(result.provider_worklog_id, None); // Not synced
+        assert_eq!(result.provider_worklog_id, None);
+        assert!(result.is_draft());
+        let saved = stored.lock().unwrap().clone().expect("entry saved");
+        assert_eq!(saved.stopped_at, Some(stop_time));
+        assert_eq!(saved.provider_worklog_id, None);
+    }
+
+    #[tokio::test]
+    async fn test_stop_active_timer_empty_comment_clears_existing_comment() {
+        let start_time = Local::now() - Duration::minutes(65);
+        let stop_time = Local::now();
+        let active_entry = create_test_entry(Some("active-id"), Some("PROJ-1"), start_time, None);
+        assert_eq!(active_entry.comment.as_deref(), Some("Test comment"));
+        let active_clone = active_entry.clone();
+        let stored = Arc::new(StdMutex::new(None));
+
+        let mut mock_repo = MockWorklogRepository::new();
+        mock_repo
+            .expect_find_active()
+            .times(1)
+            .returning(move || Ok(Some(active_clone.clone())));
+        let capture = stored.clone();
+        mock_repo.expect_update().times(1).returning(move |entry| {
+            *capture.lock().unwrap() = Some(entry.clone());
+            Ok(())
+        });
+
+        let mut mock_tracker = MockIssueTrackerClient::new();
+        mock_tracker.expect_sync_worklog().times(0);
+
+        let service = WorklogService::new(Arc::new(mock_repo), Arc::new(mock_tracker));
+
+        let result = service
+            .stop_active_timer(stop_time, Some(String::new()))
+            .await
+            .unwrap();
+
+        assert_eq!(result.comment, None);
+        let saved = stored.lock().unwrap().clone().expect("entry saved");
+        assert_eq!(saved.comment, None);
     }
 
     #[tokio::test]

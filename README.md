@@ -127,18 +127,21 @@ never dropped).
 `timesheet del -i ISSUE -w WORKLOG_ID` explicitly deletes the worklog from Jira
 and hides it locally. Add `--local-only` to hide it locally without touching
 Jira. `timesheet add --offline` creates a draft without calling Jira; online
-`add` and stopping a timer still attempt a create-only upload and leave the
-draft in place if that upload fails.
+`add` attempts a create-only upload and leaves the draft in place if it fails.
+Stopping a timer always saves a local draft; upload it explicitly with
+`timesheet sync` (or the Sync dialog in the app).
 
 ### Legacy schema migration
 
 Databases created by earlier versions (legacy schema v1 with separate
 `worklog`, `timer`, `issue`, `component`, `issue_component`, and `user` tables)
-are upgraded automatically to schema v2 at storage initialization, before any
-service or network access:
+are upgraded automatically to the current schema at storage initialization,
+before any service or network access (schema v2 databases gain the
+`hidden_reason` column):
 
-* A backup file (`worklog.db.backup.YYYY-MM-DD_HH-MM-SS.db`) is created next
-  to the database first.
+* A consistent online backup file
+  (`worklog.db.backup.YYYY-MM-DD_HH-MM-SS.mmm.db`) is created next to the
+  database first.
 * The migration runs in a single SQLite transaction; any failure rolls back
   and leaves the schema unchanged. It makes no Jira calls. If migration fails,
   the error reports the backup file path for recovery.
@@ -152,7 +155,7 @@ service or network access:
   duplicate).
 * Issues and components become issues with component names as JSON tags;
   users are copied over.
-* `schema_version` is set to 2. Databases with an explicit version other than 2
+* `schema_version` is set to 3. Databases with an unknown explicit version
   (dev-only intermediate builds) are rejected with an error asking you to
   delete the database.
 

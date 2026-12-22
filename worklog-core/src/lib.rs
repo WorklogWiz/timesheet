@@ -71,6 +71,7 @@ pub mod traits;
 pub use domain::{
     DeleteResult, DeleteScope, DraftSkip, DraftSkipReason, EditResult, Issue, IssueKey,
     PotentialMatch, PushResult, RefreshResult, RemoteWorklog, User, WorklogEntry,
+    HIDDEN_REASON_LOCAL, HIDDEN_REASON_REMOTE_DELETED,
 };
 pub use error::{WorklogError, WorklogResult};
 pub use services::{IssueService, SyncService, UserService, WorklogService};
