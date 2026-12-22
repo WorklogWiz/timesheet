@@ -1,10 +1,17 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { TaskSession, TimeCode, JiraConfig, OAuthConfig, OAuthTokenResponse, OAuthFlowResult, JiraIssue, RefreshResult, PushResult, WorklogEntry } from './types';
+import type { TaskSession, TimeCode, JiraConfig, OAuthConfig, OAuthTokenResponse, OAuthFlowResult, JiraIssue, JiraProjectInfo, AppInfo, RefreshResult, PushResult, WorklogEntry, SleepAction, SyncStatus } from './types';
 
 export const api = {
   // Timer commands
-  startTimer: (issueKey?: string) => invoke<string>('start_timer', { issueKey: issueKey || null }),
-  stopTimer: () => invoke<TaskSession>('stop_timer'),
+  startTimer: (issueKey?: string, comment?: string) =>
+    invoke<string>('start_timer', { issueKey: issueKey || null, comment: comment || null }),
+  // Preserve an explicit empty string so the backend can clear a comment.
+  stopTimer: (comment?: string) =>
+    invoke<TaskSession>('stop_timer', { comment: comment ?? null }),
+  updateActiveTimer: (issueKey: string | null, comment: string | null) =>
+    invoke<TaskSession>('update_active_timer', { issueKey, comment }),
+  discardActiveTimer: () => invoke<void>('discard_active_timer'),
+  sleepAction: (action: SleepAction) => invoke<void>('sleep_action', { action }),
   getActiveTimer: () => invoke<TaskSession | null>('get_active_timer'),
   getCurrentTime: () => invoke<string>('get_current_time'),
   isInProgress: () => invoke<boolean>('is_in_progress'),
@@ -39,6 +46,7 @@ export const api = {
     invoke<PushResult>('push_drafts', { forceDraftIds: forceDraftIds ?? null }),
   linkDraft: (localId: string, providerWorklogId: string) =>
     invoke<WorklogEntry>('link_draft', { localId, providerWorklogId }),
+  getSyncStatus: () => invoke<SyncStatus>('get_sync_status'),
 
   // Jira configuration
   getJiraConfig: () => invoke<JiraConfig | null>('get_jira_config'),
@@ -54,9 +62,16 @@ export const api = {
 
   // Jira issues
   getAllJiraIssues: () => invoke<JiraIssue[]>('get_all_jira_issues'),
+  listJiraProjects: () => invoke<JiraProjectInfo[]>('list_jira_projects'),
 
   // Connection health
   verifyJiraConnection: () => invoke<void>('verify_jira_connection'),
+
+  // App info and data/recovery
+  getAppInfo: () => invoke<AppInfo>('get_app_info'),
+  backupDatabaseNow: () => invoke<string | null>('backup_database_now'),
+  openBackupFolder: () => invoke<void>('open_backup_folder'),
+  exportSessions: (format: 'csv' | 'json') => invoke<string>('export_sessions', { format }),
 };
 
 // Standalone API functions for convenience

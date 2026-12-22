@@ -8,6 +8,7 @@ export interface TaskSession {
   synced_to_tracker: boolean; // Whether this has been synced to the issue tracker
   tracker_worklog_id: string | null; // Issue tracker's worklog ID if synced
   time_codes: TimeCode[];
+  hidden_reason?: 'local' | 'remote_deleted' | null;
 }
 
 export interface TimeCode {
@@ -106,5 +107,36 @@ export interface LinkDiff {
   local: string;
   remote: string;
 }
+
+export interface SyncStatus {
+  last_success_at: string | null;
+  last_error: string | null;
+  draft_count: number;
+  hidden_count: number;
+  syncing: boolean;
+}
+
+export interface SyncProgressEvent {
+  phase: 'fetch' | 'upload';
+  message: string;
+}
+
+export interface JiraProjectInfo {
+  key: string;
+  name: string;
+}
+
+export interface AppInfo {
+  version: string;
+  database_path: string;
+  config_path: string;
+}
+
+export type SleepAction =
+  | 'continue'
+  | 'stop'
+  | 'stop_at_sleep'
+  | 'worked_other'
+  | 'stop_start_new';
 
 export type Route = '/sessions' | '/week' | '/settings';

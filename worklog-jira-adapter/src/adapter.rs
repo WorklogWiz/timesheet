@@ -88,6 +88,27 @@ impl JiraAdapter {
 
         Ok(user.display_name)
     }
+
+    /// List all Jira projects visible to the authenticated user.
+    ///
+    /// Private projects are excluded (Jira filters them server-side and they
+    /// are filtered again defensively) and the result is sorted by project key.
+    ///
+    /// # Errors
+    /// Returns an error if the Jira project search request fails.
+    pub async fn list_projects(&self) -> WorklogResult<Vec<(String, String)>> {
+        let projects = self.client.get_projects(Vec::new()).await.map_err(|e| {
+            WorklogError::IssueTrackerError(format!("Failed to fetch projects: {e}"))
+        })?;
+
+        let mut projects: Vec<(String, String)> = projects
+            .into_iter()
+            .filter(|project| !project.is_private)
+            .map(|project| (project.key, project.name))
+            .collect();
+        projects.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(projects)
+    }
 }
 
 #[async_trait]
@@ -352,6 +373,7 @@ impl IssueTrackerClient for JiraAdapter {
                 tags: vec![],
                 provider_worklog_id: Some(jira_wl.id),
                 hidden_at: None,
+                hidden_reason: None,
                 created_at: created_local,
                 updated_at: updated_local, // Use Jira's updated timestamp
             };
@@ -464,6 +486,7 @@ mod tests {
             tags: vec![],
             provider_worklog_id: provider_worklog_id.map(str::to_string),
             hidden_at: None,
+            hidden_reason: None,
             created_at: started,
             updated_at: started,
         }
@@ -745,5 +768,117 @@ mod tests {
             .with_timezone(&Local);
         assert_eq!(entry.updated_at, expected_updated);
         assert!(entry.stopped_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_list_projects_filters_private_and_sorts_by_key() {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+
+        let projects_mock = server
+            .mock(
+                "GET",
+                Matcher::Regex(
+                    r"^/rest/api/latest/project/search\?maxResults=50&startAt=0$".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                    "nextPage": null,
+                    "startAt": 0,
+                    "maxResults": 50,
+                    "total": 3,
+                    "isLast": true,
+                    "values": [
+                        {"id": "1", "key": "ZED", "name": "Zed Project", "self": "http://example.com/1", "isPrivate": false},
+                        {"id": "2", "key": "ALP", "name": "Alpha Project", "self": "http://example.com/2", "isPrivate": false},
+                        {"id": "3", "key": "SEC", "name": "Secret Project", "self": "http://example.com/3", "isPrivate": true}
+                    ]
+                }"#,
+            )
+            .create_async()
+            .await;
+
+        let adapter = test_adapter(&url);
+        let projects = adapter.list_projects().await.unwrap();
+        projects_mock.assert_async().await;
+
+        assert_eq!(
+            projects,
+            vec![
+                ("ALP".to_string(), "Alpha Project".to_string()),
+                ("ZED".to_string(), "Zed Project".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_projects_follows_next_page_and_sorts() {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+
+        let first_page = server
+            .mock(
+                "GET",
+                Matcher::Regex(
+                    r"^/rest/api/latest/project/search\?maxResults=50&startAt=0$".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                    "nextPage": "/project/search?maxResults=50&startAt=50",
+                    "startAt": 0,
+                    "maxResults": 50,
+                    "total": 3,
+                    "isLast": false,
+                    "values": [
+                        {"id": "1", "key": "ZED", "name": "Zed Project", "self": "http://example.com/1", "isPrivate": false},
+                        {"id": "2", "key": "SEC", "name": "Secret Project", "self": "http://example.com/2", "isPrivate": true}
+                    ]
+                }"#,
+            )
+            .create_async()
+            .await;
+
+        let second_page = server
+            .mock(
+                "GET",
+                Matcher::Regex(
+                    r"^/rest/api/latest/project/search\?maxResults=50&startAt=50$".to_string(),
+                ),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                    "nextPage": null,
+                    "startAt": 50,
+                    "maxResults": 50,
+                    "total": 3,
+                    "isLast": true,
+                    "values": [
+                        {"id": "3", "key": "ALP", "name": "Alpha Project", "self": "http://example.com/3", "isPrivate": false}
+                    ]
+                }"#,
+            )
+            .create_async()
+            .await;
+
+        let adapter = test_adapter(&url);
+        let projects = adapter.list_projects().await.unwrap();
+        first_page.assert_async().await;
+        second_page.assert_async().await;
+
+        assert_eq!(
+            projects,
+            vec![
+                ("ALP".to_string(), "Alpha Project".to_string()),
+                ("ZED".to_string(), "Zed Project".to_string()),
+            ]
+        );
     }
 }
