@@ -4,7 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/sve
 import { listen } from '@tauri-apps/api/event';
 import TimerBar from './TimerBar.svelte';
 import { api } from '../lib/api';
-import { preferences, sleepPrompt } from '../lib/stores';
+import { preferences, requestStartTimer, sleepPrompt } from '../lib/stores';
 import { pushToast } from '../lib/toasts';
 import type { TaskSession } from '../lib/types';
 
@@ -339,5 +339,110 @@ describe('TimerBar', () => {
     await waitFor(() =>
       expect(vi.mocked(api.getActiveTimer).mock.calls.length).toBeGreaterThan(callsBefore)
     );
+  });
+
+  it('shows a load error with retry and recovers', async () => {
+    vi.mocked(api.getActiveTimer)
+      .mockRejectedValueOnce(new Error('timer endpoint failed'))
+      .mockResolvedValueOnce(makeActive());
+    vi.mocked(api.getCurrentTime).mockResolvedValue('00:01:23');
+    render(TimerBar);
+
+    expect(await screen.findByText('timer endpoint failed')).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('PROJ-1')).toBeInTheDocument();
+  });
+
+  it('opens the start editor from a title-bar request and expanded variant', async () => {
+    render(TimerBar, { variant: 'expanded' });
+    expect(await screen.findByRole('button', { name: 'Start timer' })).toBeInTheDocument();
+    requestStartTimer();
+    expect(await screen.findByRole('dialog', { name: 'Start timer' })).toBeInTheDocument();
+  });
+
+  it('reports start, edit, stop, and discard failures inline', async () => {
+    vi.mocked(api.startTimer).mockRejectedValueOnce(new Error('start failed'));
+    const { unmount } = render(TimerBar);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Start timer' }));
+    await fireEvent.click(
+      within(screen.getByRole('dialog', { name: 'Start timer' })).getByRole('button', {
+        name: 'Start timer',
+      })
+    );
+    expect(await screen.findByRole('alert')).toHaveTextContent('start failed');
+    await fireEvent.click(
+      within(screen.getByRole('dialog', { name: 'Start timer' })).getByRole('button', {
+        name: 'Cancel',
+      })
+    );
+    unmount();
+
+    vi.mocked(api.getActiveTimer).mockResolvedValue(makeActive({ issue_key: null }));
+    vi.mocked(api.getCurrentTime).mockResolvedValue('00:01:23');
+    vi.mocked(api.updateActiveTimer).mockRejectedValueOnce(new Error('edit failed'));
+    vi.mocked(api.stopTimer).mockRejectedValueOnce(new Error('stop failed'));
+    vi.mocked(api.discardActiveTimer).mockRejectedValueOnce(new Error('discard failed'));
+    render(TimerBar);
+    await screen.findByRole('button', { name: 'Edit timer details' });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit timer details' }));
+    const editDialog = screen.getByRole('dialog', { name: 'Edit timer' });
+    await fireEvent.click(within(editDialog).getByRole('button', { name: 'Save' }));
+    expect(await within(editDialog).findByRole('alert')).toHaveTextContent('edit failed');
+    await fireEvent.click(within(editDialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Edit timer' })).not.toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    const stopDialog = screen.getByRole('dialog', { name: 'Stop timer' });
+    await fireEvent.click(within(stopDialog).getByRole('button', { name: 'Save session' }));
+    expect(await within(stopDialog).findByRole('alert')).toHaveTextContent('stop failed');
+    await fireEvent.click(within(stopDialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Stop timer' })).not.toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    const discardDialog = screen.getByRole('dialog', { name: 'Discard timer?' });
+    expect(discardDialog).toHaveTextContent('with no issue');
+    await fireEvent.click(within(discardDialog).getByRole('button', { name: 'Discard' }));
+    expect(await within(discardDialog).findByRole('alert')).toHaveTextContent('discard failed');
+    await fireEvent.click(within(discardDialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Discard timer?' })).not.toBeInTheDocument();
+  });
+
+  it('refreshes on timer-started/session-updated events and handles unformatted backend time', async () => {
+    vi.mocked(api.getActiveTimer).mockResolvedValue(makeActive());
+    vi.mocked(api.getCurrentTime).mockResolvedValue('not-a-time');
+    const handlers = new Map<string, (event: { payload: unknown }) => void>();
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      handlers.set(event as string, handler as (event: { payload: unknown }) => void);
+      return () => {};
+    });
+    render(TimerBar);
+    expect(await screen.findByText(/^00:0[12]:\d{2}$/)).toBeInTheDocument();
+
+    const callsBefore = vi.mocked(api.getActiveTimer).mock.calls.length;
+    handlers.get('timer-started')?.({ payload: null });
+    handlers.get('session-updated')?.({ payload: null });
+    handlers.get('timer-update')?.({ payload: { time: 'bogus', in_progress: false } });
+    await waitFor(() =>
+      expect(vi.mocked(api.getActiveTimer).mock.calls.length).toBeGreaterThanOrEqual(
+        callsBefore + 3
+      )
+    );
+  });
+
+  it('calls a late listener cleanup if it resolves after unmount', async () => {
+    const resolvers: Array<(unlisten: () => void) => void> = [];
+    const unlisten = vi.fn();
+    vi.mocked(listen).mockImplementation(
+      () =>
+        new Promise<() => void>((resolve) => {
+          resolvers.push(resolve);
+        })
+    );
+    const { unmount } = render(TimerBar);
+    await screen.findByRole('button', { name: 'Start timer' });
+    unmount();
+    resolvers.forEach((resolve) => resolve(unlisten));
+    await waitFor(() => expect(unlisten).toHaveBeenCalledTimes(4));
   });
 });

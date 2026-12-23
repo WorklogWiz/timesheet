@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { listen, emit } from '@tauri-apps/api/event';
 import SyncDialog from './SyncDialog.svelte';
@@ -364,5 +365,166 @@ describe('SyncDialog', () => {
     expect(within(dialog).getByText(/Jira isn't configured/i)).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: 'Download' })).toBeDisabled();
     expect(within(dialog).getByLabelText(/Upload 0 completed drafts/)).toBeDisabled();
+  });
+
+  it('shows a status load error and retries', async () => {
+    vi.mocked(api.getSyncStatus)
+      .mockRejectedValueOnce(new Error('status unavailable'))
+      .mockResolvedValueOnce(makeStatus());
+
+    const dialog = await openDialog();
+    expect(await within(dialog).findByText("Couldn't load sync status: status unavailable")).toBeInTheDocument();
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Retry' }));
+    await waitForLoaded(dialog);
+  });
+
+  it('closes and resets the dialog', async () => {
+    const dialog = await openDialog();
+    await waitForLoaded(dialog);
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+    expect(get(syncDialogOpen)).toBe(false);
+    expect(screen.queryByRole('dialog', { name: 'Sync with Jira' })).not.toBeInTheDocument();
+  });
+
+  it('shows background sync and last sync error notices', async () => {
+    vi.mocked(api.getSyncStatus).mockResolvedValue(
+      makeStatus({ syncing: true, last_error: 'Previous run failed' })
+    );
+
+    const dialog = await openDialog();
+    await waitForLoaded(dialog);
+
+    expect(within(dialog).getByText('A sync is already running in the background.')).toBeInTheDocument();
+    expect(within(dialog).getByText(/Previous run failed/)).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Download' })).toBeDisabled();
+  });
+
+  it('reports upload failures and describes skipped drafts', async () => {
+    vi.mocked(api.getSyncStatus).mockResolvedValue(makeStatus({ draft_count: 1 }));
+    vi.mocked(api.getAllSessions).mockResolvedValue([makeSession()]);
+    vi.mocked(api.pushDrafts).mockResolvedValue(
+      makePushResult({
+        uploaded: 1,
+        skipped: [
+          { local_id: 'draft-1', reason: 'MissingIssueKey' },
+          { local_id: 'missing-draft', reason: 'IssueNotFound' },
+        ],
+        upload_errors: ['upload rejected'],
+      })
+    );
+
+    const dialog = await openDialog();
+    const checkbox = await within(dialog).findByLabelText('Upload 1 completed draft to Jira');
+    await fireEvent.click(checkbox);
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Sync' }));
+
+    expect(await within(dialog).findByText(/no issue key assigned/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Draft missing-draft: issue does not exist in Jira/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/upload rejected/)).toBeInTheDocument();
+    expect(pushToast).not.toHaveBeenCalledWith('Sync complete', 'success');
+  });
+
+  it('reports a rejected draft upload', async () => {
+    vi.mocked(api.getSyncStatus).mockResolvedValue(makeStatus({ draft_count: 1 }));
+    vi.mocked(api.pushDrafts).mockRejectedValue(new Error('upload crashed'));
+
+    const dialog = await openDialog();
+    const checkbox = await within(dialog).findByLabelText('Upload 1 completed draft to Jira');
+    await fireEvent.click(checkbox);
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Sync' }));
+
+    expect(await within(dialog).findByText(/upload crashed/)).toBeInTheDocument();
+    expect(pushToast).not.toHaveBeenCalledWith('Sync complete', 'success');
+  });
+
+  it('shows link differences and keeps the confirm dialog open on link failure', async () => {
+    vi.mocked(api.getAllSessions).mockResolvedValue([
+      makeSession({
+        issue_key: 'OTHER-1',
+        start_date: new Date(2026, 11, 10, 9, 5).toISOString(),
+        end_date: null,
+        comment: 'Different comment',
+      }),
+    ]);
+    vi.mocked(api.refreshFromJira).mockResolvedValue(
+      makeRefreshResult({ potential_matches: [makeMatch()] })
+    );
+    vi.mocked(api.linkDraft).mockRejectedValueOnce(new Error('link failed'));
+
+    const dialog = await openDialog();
+    await waitForLoaded(dialog);
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Download' }));
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Link' }));
+
+    const confirm = await screen.findByRole('dialog', { name: 'Confirm Link' });
+    expect(confirm).toHaveTextContent('OTHER-1');
+    expect(confirm).toHaveTextContent('Different comment');
+    expect(confirm).toHaveTextContent('Duration');
+    await fireEvent.click(within(confirm).getByRole('button', { name: 'Link anyway' }));
+    expect(await within(confirm).findByRole('alert')).toHaveTextContent(
+      'Failed to link draft: link failed'
+    );
+    await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Confirm Link' })).not.toBeInTheDocument();
+  });
+
+  it('shows a missing local draft diff and copies sync errors', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    vi.mocked(api.getSyncStatus).mockResolvedValue(makeStatus({ draft_count: 1 }));
+    vi.mocked(api.refreshFromJira).mockResolvedValue(
+      makeRefreshResult({ potential_matches: [makeMatch({ local_id: 'missing-draft' })] })
+    );
+    vi.mocked(api.pushDrafts).mockResolvedValue(
+      makePushResult({
+        potential_matches: [makeMatch({ local_id: 'missing-draft' })],
+        upload_errors: ['network down'],
+      })
+    );
+    vi.mocked(api.linkDraft).mockResolvedValue({} as WorklogEntry);
+
+    const dialog = await openDialog();
+    const checkbox = await within(dialog).findByLabelText('Upload 1 completed draft to Jira');
+    await fireEvent.click(checkbox);
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Sync' }));
+    await within(dialog).findByText(/network down/);
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Copy error: network down' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('network down'));
+    expect(pushToast).toHaveBeenCalledWith('Copied to clipboard', 'success');
+
+    await fireEvent.click(await within(dialog).findByRole('button', { name: 'Link' }));
+    const confirm = await screen.findByRole('dialog', { name: 'Confirm Link' });
+    expect(confirm).toHaveTextContent('(local draft not loaded)');
+    await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+  });
+
+  it('links a duplicate found during upload and removes it from results', async () => {
+    const same = makeMatch({ comment: 'Local comment' });
+    vi.mocked(api.getSyncStatus).mockResolvedValue(makeStatus({ draft_count: 1 }));
+    vi.mocked(api.getAllSessions).mockResolvedValue([makeSession()]);
+    vi.mocked(api.pushDrafts).mockResolvedValue(
+      makePushResult({
+        potential_matches: [same],
+        skipped: [{ local_id: 'draft-1', reason: 'PotentialMatch' }],
+      })
+    );
+
+    const dialog = await openDialog();
+    const checkbox = await within(dialog).findByLabelText('Upload 1 completed draft to Jira');
+    await fireEvent.click(checkbox);
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Sync' }));
+    await within(dialog).findByText(/Possible duplicates/);
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Link' }));
+
+    await waitFor(() => expect(api.linkDraft).toHaveBeenCalledWith('draft-1', 'wl-77'));
+    await waitFor(() =>
+      expect(within(dialog).queryByText(/Possible duplicates/)).not.toBeInTheDocument()
+    );
+    expect(pushToast).toHaveBeenCalledWith('Linked to Jira worklog', 'success');
   });
 });

@@ -164,4 +164,84 @@ describe('HiddenSessionsDrawer', () => {
     await fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('shows inline errors when restoring fails', async () => {
+    vi.mocked(api.restoreSession).mockRejectedValueOnce(new Error('restore denied'));
+    render(HiddenSessionsDrawer, { show: true, onClose: vi.fn(), onChanged: vi.fn() });
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Restore locally' }));
+
+    const dialog = screen.getByRole('dialog', { name: 'Hidden sessions' });
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Failed to restore session: restore denied'
+    );
+    expect(within(dialog).getByText('ABC-9')).toBeInTheDocument();
+  });
+
+  it('keeps the delete confirmation open with the error and allows cancel', async () => {
+    vi.mocked(api.deleteSession).mockRejectedValueOnce(new Error('delete denied'));
+    render(HiddenSessionsDrawer, { show: true, onClose: vi.fn(), onChanged: vi.fn() });
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete from Jira' }));
+    const confirm = await screen.findByRole('dialog', { name: 'Delete from Jira?' });
+    await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete from Jira' }));
+
+    expect(await within(confirm).findByRole('alert')).toHaveTextContent('delete denied');
+    await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog', { name: 'Delete from Jira?' })).not.toBeInTheDocument();
+  });
+
+  it('traps Tab focus inside the drawer', async () => {
+    render(HiddenSessionsDrawer, { show: true, onClose: vi.fn(), onChanged: vi.fn() });
+    await screen.findByText('ABC-9');
+
+    const first = screen.getByRole('button', { name: 'Close hidden sessions' });
+    const last = screen.getByRole('button', { name: 'Delete from Jira' });
+    first.focus();
+    await fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(last);
+
+    await fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(first);
+  });
+
+  it('closes on overlay click and restores focus to the opener', async () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'Open hidden';
+    document.body.appendChild(opener);
+    opener.focus();
+    const onClose = vi.fn();
+    const { rerender } = render(HiddenSessionsDrawer, {
+      show: true,
+      onClose,
+      onChanged: vi.fn(),
+    });
+    await screen.findByText('ABC-9');
+
+    const overlay = document.querySelector<HTMLElement>('.drawer-overlay')!;
+    await fireEvent.click(overlay);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await rerender({ show: false, onClose, onChanged: vi.fn() });
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+
+  it('renders fallbacks for missing issue keys and invalid dates', async () => {
+    vi.mocked(api.getHiddenSessions).mockResolvedValue([
+      makeHidden({
+        issue_key: null,
+        start_date: 'not-a-date',
+        end_date: null,
+        comment: null,
+        tracker_worklog_id: null,
+        synced_to_tracker: false,
+      }),
+    ]);
+    render(HiddenSessionsDrawer, { show: true, onClose: vi.fn(), onChanged: vi.fn() });
+
+    const dialog = await screen.findByRole('dialog', { name: 'Hidden sessions' });
+    expect(await within(dialog).findByText('No issue key')).toBeInTheDocument();
+    expect(within(dialog).getByText('not-a-date')).toBeInTheDocument();
+  });
 });

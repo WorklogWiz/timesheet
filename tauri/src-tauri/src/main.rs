@@ -2270,6 +2270,43 @@ mod tests {
         assert!(up_to_date.marker.is_none());
     }
 
+    #[test]
+    fn sync_menu_display_handles_plurals_and_local_only_counts() {
+        let drafts = sync_menu_display(SyncMenuStatus::Drafts {
+            draft_count: 3,
+            local_only_count: 2,
+        });
+        assert_eq!(drafts.subtext, "3 drafts to upload · 2 without issue key");
+        assert_eq!(drafts.marker, Some(SYNC_MARKER_ORANGE));
+
+        let attention = sync_menu_display(SyncMenuStatus::NeedsAttention {
+            draft_count: 0,
+            local_only_count: 1,
+        });
+        assert_eq!(attention.subtext, "Needs attention · 1 without issue key");
+        assert_eq!(attention.marker, Some(SYNC_MARKER_RED));
+
+        let up_to_date = sync_menu_display(SyncMenuStatus::UpToDate {
+            local_only_count: 1,
+        });
+        assert_eq!(up_to_date.subtext, "Up to date · 1 without issue key");
+        assert!(up_to_date.marker.is_none());
+    }
+
+    #[test]
+    fn sync_marker_icon_draws_a_centered_dot() {
+        assert!(sync_marker_icon(None).is_none());
+
+        let image = sync_marker_icon(Some(SYNC_MARKER_ORANGE)).expect("marker icon");
+        assert_eq!(image.width(), 16);
+        assert_eq!(image.height(), 16);
+        let rgba = image.rgba();
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+
+        let center = (8 * 16 + 8) * 4;
+        assert_eq!(&rgba[center..center + 4], &SYNC_MARKER_ORANGE[..]);
+    }
+
     use super::*;
 
     fn utc(value: &str) -> DateTime<Utc> {

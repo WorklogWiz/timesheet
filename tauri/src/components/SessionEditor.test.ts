@@ -283,4 +283,41 @@ describe('SessionEditor', () => {
     expect(screen.getByLabelText('End date')).toHaveValue('2026-03-04');
     expect(screen.getByLabelText('End time')).toHaveValue('09:45');
   });
+
+  it('defaults a prefilled start to a one-hour end and validates required start fields', async () => {
+    const start = new Date(2026, 2, 4, 8, 15);
+    render(SessionEditor, {
+      show: true,
+      prefillStart: start.toISOString(),
+      onSaved: vi.fn(),
+      onCancel: vi.fn(),
+    });
+
+    expect(screen.getByLabelText('End date')).toHaveValue('2026-03-04');
+    expect(screen.getByLabelText('End time')).toHaveValue('09:15');
+
+    await setField('Start date', '');
+    await fireEvent.submit(screen.getByLabelText('Comment').closest('form')!);
+    expect(await screen.findByText('Start date is required.')).toBeInTheDocument();
+
+    await setField('Start date', '2026-03-04');
+    await setField('Start time', '');
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('Start time is required.')).toBeInTheDocument();
+    expect(api.addSession).not.toHaveBeenCalled();
+  });
+
+  it('falls back to local session data when fetching the saved row fails', async () => {
+    vi.mocked(api.getSession).mockRejectedValueOnce(new Error('not found'));
+    const onSaved = vi.fn();
+    render(SessionEditor, { show: true, onSaved, onCancel: vi.fn() });
+
+    await setField('Comment', 'Fallback comment');
+    await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    const saved = onSaved.mock.calls[0][0];
+    expect(saved.comment).toBe('Fallback comment');
+    expect(saved.issue_key).toBeNull();
+  });
 });
