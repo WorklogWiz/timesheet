@@ -5,6 +5,11 @@ use chrono::{DateTime, Duration, Local};
 use log::warn;
 use serde::{Deserialize, Serialize};
 
+/// Hidden only in this app; the remote worklog still exists.
+pub const HIDDEN_REASON_LOCAL: &str = "local";
+/// Hidden because the remote worklog was deleted or no longer exists.
+pub const HIDDEN_REASON_REMOTE_DELETED: &str = "remote_deleted";
+
 /// A worklog entry representing tracked time
 ///
 /// This type unifies the concepts of "timer" and "worklog":
@@ -77,6 +82,11 @@ pub struct WorklogEntry {
     #[serde(default)]
     pub hidden_at: Option<DateTime<Local>>,
 
+    /// Why this entry was hidden: `"local"` when hidden only in this app, or
+    /// `"remote_deleted"` when the remote worklog was deleted or disappeared.
+    #[serde(default)]
+    pub hidden_reason: Option<String>,
+
     /// When this record was created
     #[serde(default = "chrono::Local::now")]
     pub created_at: DateTime<Local>,
@@ -108,6 +118,7 @@ impl WorklogEntry {
             tags: Vec::new(),
             provider_worklog_id: None,
             hidden_at: None,
+            hidden_reason: None,
             created_at: now,
             updated_at: now,
         }
@@ -131,6 +142,7 @@ impl WorklogEntry {
             tags: Vec::new(),
             provider_worklog_id: None,
             hidden_at: None,
+            hidden_reason: None,
             created_at: now,
             updated_at: now,
         }
@@ -160,6 +172,12 @@ impl WorklogEntry {
     #[must_use]
     pub fn is_hidden(&self) -> bool {
         self.hidden_at.is_some()
+    }
+
+    /// Check if this hidden entry was removed from the remote tracker.
+    #[must_use]
+    pub fn is_remote_deleted(&self) -> bool {
+        self.hidden_reason.as_deref() == Some(HIDDEN_REASON_REMOTE_DELETED)
     }
 
     /// Calculate the duration of this entry
@@ -238,12 +256,21 @@ impl WorklogEntry {
     /// Hide this entry locally (never propagated to Jira)
     pub fn hide(&mut self, now: DateTime<Local>) {
         self.hidden_at = Some(now);
+        self.hidden_reason = Some(HIDDEN_REASON_LOCAL.to_string());
+        self.updated_at = now;
+    }
+
+    /// Mark this entry hidden because the remote worklog was deleted or is gone.
+    pub fn mark_remote_deleted(&mut self, now: DateTime<Local>) {
+        self.hidden_at = Some(now);
+        self.hidden_reason = Some(HIDDEN_REASON_REMOTE_DELETED.to_string());
         self.updated_at = now;
     }
 
     /// Restore a locally hidden entry
     pub fn unhide(&mut self) {
         self.hidden_at = None;
+        self.hidden_reason = None;
         self.updated_at = Local::now();
     }
 
@@ -322,11 +349,22 @@ mod tests {
 
         assert!(entry.is_hidden());
         assert_eq!(entry.hidden_at, Some(now));
+        assert_eq!(entry.hidden_reason.as_deref(), Some(HIDDEN_REASON_LOCAL));
+        assert!(!entry.is_remote_deleted());
         assert_eq!(entry.updated_at, now);
+
+        entry.mark_remote_deleted(now);
+        assert!(entry.is_remote_deleted());
+        assert_eq!(
+            entry.hidden_reason.as_deref(),
+            Some(HIDDEN_REASON_REMOTE_DELETED)
+        );
 
         entry.unhide();
         assert!(!entry.is_hidden());
         assert!(entry.hidden_at.is_none());
+        assert!(entry.hidden_reason.is_none());
+        assert!(!entry.is_remote_deleted());
     }
 
     #[test]

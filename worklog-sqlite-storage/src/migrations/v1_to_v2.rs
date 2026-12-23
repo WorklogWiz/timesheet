@@ -468,6 +468,7 @@ mod tests {
             "tags",
             "provider_worklog_id",
             "hidden_at",
+            "hidden_reason",
             "created_at",
             "updated_at",
         ]
@@ -669,7 +670,7 @@ mod tests {
 
         initialize_or_migrate(&mut conn).unwrap();
 
-        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(schema_version(&conn).unwrap(), 3);
         assert_eq!(columns(&conn, "worklogs"), expected_v2_worklog_columns());
         assert_legacy_tables_dropped(&conn);
 
@@ -777,7 +778,7 @@ mod tests {
 
         initialize_or_migrate(&mut conn).unwrap();
 
-        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(schema_version(&conn).unwrap(), 3);
         assert_legacy_tables_dropped(&conn);
 
         let row: (
@@ -1081,7 +1082,7 @@ mod tests {
 
         initialize_or_migrate(&mut conn).unwrap();
 
-        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(schema_version(&conn).unwrap(), 3);
         assert!(table_exists(&conn, "worklogs"));
         assert!(table_exists(&conn, "issues"));
         assert!(table_exists(&conn, "users"));
@@ -1091,7 +1092,7 @@ mod tests {
 
         // Re-running initialization is a no-op.
         initialize_or_migrate(&mut conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(schema_version(&conn).unwrap(), 3);
     }
 
     #[test]

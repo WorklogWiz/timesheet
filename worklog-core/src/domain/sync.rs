@@ -58,6 +58,7 @@ impl RemoteWorklog {
             tags: vec![],
             provider_worklog_id: Some(self.provider_worklog_id.clone()),
             hidden_at: None,
+            hidden_reason: None,
             created_at: now,
             updated_at: self.updated_at.with_timezone(&Local),
         }

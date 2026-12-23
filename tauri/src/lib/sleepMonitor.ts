@@ -1,7 +1,8 @@
 import { listen, emit } from '@tauri-apps/api/event';
-import { invoke } from '@tauri-apps/api/core';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
-import * as api from './api';
+import { api } from './api';
+import { clearSleepPrompt, setSleepPrompt } from './stores';
+import type { SleepAction } from './types';
 
 export async function initSleepMonitor() {
   console.log('🛌 Initializing sleep monitor...');
@@ -62,24 +63,20 @@ export async function initSleepMonitor() {
 }
 
 function showSleepDialog(sleepDuration: string, issueKey: string | null) {
-  // Emit event to show dialog in the UI
+  // Persist the pending prompt so both the dialog and timer widget can respond,
+  // even if the dialog was missed or dismissed.
+  setSleepPrompt({ sleepDuration, issueKey });
+
+  // Keep emitting for compatibility with any event-driven listeners.
   emit('show-sleep-dialog', {
     sleepDuration,
     issueKey,
   });
 }
 
-export async function handleSleepResponse(action: 'stop' | 'continue') {
+export async function handleSleepResponse(action: SleepAction) {
   console.log(`🎯 User selected: ${action}`);
-
-  if (action === 'stop') {
-    console.log('⏹️ Stopping timer due to sleep...');
-    await invoke('handle_sleep_stop');
-    console.log('✅ Timer stopped');
-  } else if (action === 'continue') {
-    console.log('▶️ Continuing timer...');
-    await invoke('handle_sleep_continue');
-    console.log('✅ Timer continues running');
-  }
+  await api.sleepAction(action);
+  clearSleepPrompt();
 }
 

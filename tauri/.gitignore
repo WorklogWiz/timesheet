@@ -8,6 +8,9 @@ yarn-error.log*
 src-tauri/target/
 dist/
 
+# Test coverage
+coverage/
+
 # macOS
 .DS_Store
 .AppleDouble

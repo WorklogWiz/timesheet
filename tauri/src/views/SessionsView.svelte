@@ -1,156 +1,159 @@
 <script lang="ts">
-  import { createBubbler, stopPropagation } from 'svelte/legacy';
-
-  const bubble = createBubbler();
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import { get } from 'svelte/store';
   import { api } from '../lib/api';
-  import { preferences } from '../lib/stores';
-  import type { TaskSession, PotentialMatch, RefreshResult, PushResult, DraftSkip, DraftSkipReason, LinkDiff } from '../lib/types';
-  import IssueSelector from '../components/IssueSelector.svelte';
-  import PotentialMatchLinkDialog from '../components/PotentialMatchLinkDialog.svelte';
+  import { pendingAddSession, preferences,
+    requestStartTimer,
+  } from '../lib/stores';
+  import type { TaskSession } from '../lib/types';
+  import IssueInput from '../components/IssueInput.svelte';
+  import SessionEditor from '../components/SessionEditor.svelte';
+  import SyncStatusPill from '../components/SyncStatusPill.svelte';
+  import HiddenSessionsDrawer from '../components/HiddenSessionsDrawer.svelte';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import FirstRunCard from '../components/FirstRunCard.svelte';
+  import { syncDialogOpen } from '../lib/dialogs';
+  import { getTagStyle } from '../lib/tagColor';
+  import { theme } from '../lib/theme';
+  import {
+    clearSessionFilters,
+    hiddenSessionsDrawerOpen,
+    sessionFilter,
+    sessionSearchQuery,
+  } from '../lib/sessionView';
+  import { pushToast } from '../lib/toasts';
+  import {
+    filterSessions,
+    formatDurationSeconds,
+    sessionDurationSeconds,
+    splitSelectedSessions,
+  } from '../lib/sessionStatus';
   import { emit, listen } from '@tauri-apps/api/event';
 
+  const FIRST_RUN_DISMISSED_KEY = 'firstRunCardDismissed';
+
+  function loadFirstRunDismissed(): boolean {
+    if (typeof window === 'undefined') {
+      return false;
+    }
+    try {
+      return localStorage.getItem(FIRST_RUN_DISMISSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  interface Props {
+    visible?: boolean;
+  }
+
+  let { visible = true }: Props = $props();
+
   let sessions: TaskSession[] = $state([]);
-  let activeTimer: TaskSession | null = null;
-  let loading = $state(true);  // Initial load (shows loading message)
+  let loading = $state(true);  // Initial load (shows skeleton rows)
   let refreshing = $state(false);  // Background refresh (shows spinner in footer)
   let error: string | null = $state(null);
-  let actionError: string | null = $state(null);
-  let actionWarning: string | null = $state(null);
+  let jiraConfigured: boolean | null = $state(null);
+  let firstRunDismissed = $state(loadFirstRunDismissed());
 
-  // Sync status
-  let syncing = $state(false);
-  let syncResult: { success: boolean; error?: string; message?: string } | null = $state(null);
-  let syncResultTimeout: ReturnType<typeof setTimeout> | null = null;
-  let syncError: string | null = $state(null);
   let selectedIds = $state(new Set<string>());
-  let editingIssueKey: string | null = null;
-  let showIssueSelector = $state(false);
-  let currentEditingSessionId: string | null = null;
 
-  // Sync panel state (mirror/draft model)
-  const SYNC_RANGES: { days: number | null; label: string; short: string }[] = [
-    { days: 30, label: '30 days', short: '30d' },
-    { days: 90, label: '90 days', short: '90d' },
-    { days: 180, label: '6 months', short: '6m' },
-    { days: 365, label: '1 year', short: '1y' },
-    { days: null, label: 'All time', short: 'All' },
-  ];
-  let showSyncPanel = $state(false);
-  let showSyncOptions = $state(false);
-  let syncRangeIndex = $state(0); // default: last 30 days
-  let alsoUploadDrafts = $state(false);
-  let syncPhase: 'idle' | 'download' | 'upload' = 'idle';
-  let refreshResult: RefreshResult | null = $state(null);
-  let pushResult: PushResult | null = $state(null);
-  let refreshError: string | null = $state(null);
-  let pushError: string | null = $state(null);
-  let linkingId: string | null = $state(null); // local_id being linked
-  let linkError: string | null = $state(null);
-  let confirmLink: { match: PotentialMatch; diffs: LinkDiff[] } | null = $state(null);
-
-  // Hidden sessions state
-  let showHidden = $state(false);
-  let hiddenSessions: TaskSession[] = $state([]);
-  let loadingHidden = $state(false);
-  let hiddenError: string | null = $state(null);
-  let restoringId: string | null = $state(null);
+  // Shared with the title-bar search and filter controls.
+  let lastSearchQuery = $sessionSearchQuery;
+  let lastFilter = $sessionFilter;
+  $effect(() => {
+    const query = $sessionSearchQuery;
+    const filter = $sessionFilter;
+    if (query !== lastSearchQuery || filter !== lastFilter) {
+      lastSearchQuery = query;
+      lastFilter = filter;
+      selectedIds = new Set();
+    }
+  });
 
   // Inline editing state
-  let editingCell: { sessionId: string; field: string } | null = $state(null);
+  let editingCell: { sessionId: string; field: 'start' | 'comment' | 'issue' } | null =
+    $state(null);
   let editingValue = $state('');
-  let editingDate = $state('');
-  let editingTime = $state('');
-  let editingOriginalDate = '';
-  let editingOriginalTime = '';
+  let editStartDate = $state('');
+  let editStartTime = $state('');
+  let editEndDate = $state('');
+  let editEndTime = $state('');
+  let editingOriginalStart = '';
+  let editingOriginalEnd = '';
+  let editingOriginalStartDate = '';
+  let editingOriginalStartTime = '';
+  let editingOriginalEndDate = '';
+  let editingOriginalEndTime = '';
+  let cellError: { sessionId: string; field: string; message: string } | null = $state(null);
+  let cellSaving = $state(false);
+  let inlineEditorEl = $state<HTMLElement | null>(null);
+  let lastFocusedEditKey: string | null = null;
 
-  // Week grouping state
+  $effect(() => {
+    const cell = editingCell;
+    const editor = inlineEditorEl;
+    if (!cell) {
+      lastFocusedEditKey = null;
+      return;
+    }
+    if (!editor) {
+      return;
+    }
+    const key = `${cell.sessionId}:${cell.field}`;
+    if (lastFocusedEditKey === key) {
+      return;
+    }
+    lastFocusedEditKey = key;
+    editor.querySelector<HTMLElement>('input, select, textarea')?.focus();
+  });
+
+  // Month / week grouping state
+  let expandedMonths = $state(new Set<string>());
   let expandedWeeks = $state(new Set<string>());
+  let weeksInitialized = false;
+
+  // Consume backend requests to open the add-session editor once visible.
+  $effect(() => {
+    if (!visible) return;
+    if ($pendingAddSession) {
+      pendingAddSession.set(false);
+      openAddModal();
+    }
+  });
 
   interface WeekGroup {
     weekKey: string;
     weekLabel: string;
+    monthKey: string;
     sessions: TaskSession[];
     totalDuration: number;
   }
 
-  // Add/Edit modal state
-  let showEditModal = $state(false);
-  let editingSession: TaskSession | null = $state(null);
-  let editError: string | null = $state(null);
-  let editForm = $state({
-    startDate: '',
-    startTime: '',
-    endDate: '',
-    endTime: '',
-    issueKey: '',
-    comment: ''
-  });
-  let editOriginal = {
-    startDate: '',
-    startTime: '',
-    endDate: '',
-    endTime: ''
-  };
+  interface MonthGroup {
+    monthKey: string;
+    monthLabel: string;
+    weeks: WeekGroup[];
+    sessionCount: number;
+    totalDuration: number;
+  }
 
-  // Delete confirmation modal state
-  let showDeleteConfirmation = $state(false);
-  let sessionsToDelete: string[] = $state([]);
-  let deleteStep: 'choice' | 'confirm-jira' = $state('choice');
-  let deleteError: string | null = $state(null);
+  // Shared session editor state
+  let showEditor = $state(false);
+  let editingSession: TaskSession | null = $state(null);
+
+  // Scoped bulk delete confirmation state
+  let bulkAction: 'remove' | 'jira' | null = $state(null);
+  let bulkTargetIds: string[] = $state([]);
+  let bulkError: string | null = $state(null);
   let deleting = $state(false);
 
   // Get time format preference from store
-  let use24Hour = $state(false);
-  preferences.subscribe(prefs => {
-    use24Hour = prefs.use24HourFormat;
-  });
+  const use24Hour = $derived($preferences.use24HourFormat);
+  const activeTheme = $derived($theme);
 
-  // Generate a consistent color for an issue key or time code
-  function getTagColor(tag: string): { bg: string; text: string; shadow: string } {
-    // Use a better hash function (DJB2) for better distribution
-    let hash = 5381;
-    for (let i = 0; i < tag.length; i++) {
-      hash = ((hash << 5) + hash) + tag.charCodeAt(i); // hash * 33 + c
-    }
-
-    // Curated color palette (hues that look good together)
-    // Using colors inspired by macOS system colors
-    const colorPalette = [
-      { hue: 211, name: 'Blue' },      // System blue
-      { hue: 154, name: 'Green' },     // System green
-      { hue: 349, name: 'Red' },       // System red
-      { hue: 40, name: 'Orange' },     // System orange
-      { hue: 281, name: 'Purple' },    // System purple
-      { hue: 186, name: 'Teal' },      // Teal
-      { hue: 320, name: 'Pink' },      // Pink
-      { hue: 26, name: 'Brown' },      // Brown
-      { hue: 200, name: 'Cyan' },      // Cyan
-      { hue: 95, name: 'Lime' },       // Lime
-      { hue: 265, name: 'Indigo' },    // Indigo
-      { hue: 15, name: 'Coral' }       // Coral
-    ];
-
-    // Select a color from the palette based on hash
-    const colorIndex = Math.abs(hash) % colorPalette.length;
-    const hue = colorPalette[colorIndex].hue;
-
-    // Use different saturation/lightness for light/dark mode
-    const isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-
-    if (isDark) {
-      return {
-        bg: `hsl(${hue}, 45%, 25%)`,
-        text: `hsl(${hue}, 65%, 80%)`,
-        shadow: `hsla(${hue}, 45%, 15%, 0.4)`
-      };
-    } else {
-      return {
-        bg: `hsl(${hue}, 50%, 92%)`,
-        text: `hsl(${hue}, 70%, 40%)`,
-        shadow: `hsla(${hue}, 50%, 70%, 0.15)`
-      };
-    }
+  function tagStyle(tag: string): string {
+    return getTagStyle(tag, activeTheme);
   }
 
   onMount(() => {
@@ -170,101 +173,37 @@
 
     // Listen for refresh and session-updated events
     register(listen('refresh-data', () => {
-      loadSessions();
+      void loadSessions();
     }));
 
     register(listen('session-updated', () => {
       console.log('SessionsView received session-updated event');
-      loadSessions(true); // Preserve expanded weeks when reloading from external updates
+      void loadSessions();
     }));
 
     register(listen('timer-started', () => {
       console.log('SessionsView received timer-started event');
-      loadSessions(true); // Preserve expanded weeks when timer starts
-    }));
-
-    // Listen for sync events
-    // Open add-session modal when backend requests it (e.g. after "Worked on Something Else" sleep response)
-    register(listen('open-add-session', () => {
-      openAddModal();
-    }));
-
-    register(listen('sync-started', () => {
-      console.log('Sync started');
-      syncing = true;
-      syncResult = null;
-      syncError = null;
-      // Clear any previous timeout
-      if (syncResultTimeout) {
-        clearTimeout(syncResultTimeout);
-        syncResultTimeout = null;
-      }
-    }));
-
-    register(listen<{
-      success: boolean;
-      added?: number;
-      updated?: number;
-      hidden_remote_removed?: number;
-      fetch_errors?: string[];
-      error?: string;
-    }>('sync-completed', (event) => {
-      console.log('Sync completed:', event.payload);
-      syncing = false;
-
-      const data = event.payload;
-      const fetchErrors = data.fetch_errors ?? [];
-      if (data.success) {
-        const added = data.added ?? 0;
-        const updated = data.updated ?? 0;
-        const hidden = data.hidden_remote_removed ?? 0;
-        const parts: string[] = [];
-        if (added > 0) parts.push(`${added} added`);
-        if (updated > 0) parts.push(`${updated} updated`);
-        if (hidden > 0) parts.push(`${hidden} hidden (no longer in Jira)`);
-        const summary = parts.length > 0 ? `Refreshed from Jira: ${parts.join(', ')}` : 'Everything is in sync';
-
-        if (fetchErrors.length > 0) {
-          // The tray refresh reports success even with per-issue fetch errors.
-          syncError = fetchErrors.join('\n');
-          syncResult = {
-            success: false,
-            error: `${summary} — ${fetchErrors.length} fetch error(s)`
-          };
-        } else {
-          syncError = null;
-          syncResult = { success: true, message: summary };
-        }
-      } else {
-        const message = data.error || 'Refresh failed';
-        syncError = message;
-        syncResult = { success: false, error: message };
-      }
-
-      // Auto-hide success messages after 5 seconds, keep errors visible
-      if (syncResult.success) {
-        syncResultTimeout = setTimeout(() => {
-          syncResult = null;
-        }, 5000);
-      }
-
-      // Reload sessions after sync
-      loadSessions(true);
-      if (showHidden) loadHiddenSessions();
+      void loadSessions();
     }));
 
     void loadSessions();
+    void loadJiraConfigured();
 
     return () => {
       destroyed = true;
       for (const cleanup of cleanups) cleanup();
       cleanups.length = 0;
-      if (syncResultTimeout) {
-        clearTimeout(syncResultTimeout);
-        syncResultTimeout = null;
-      }
     };
   });
+
+  async function loadJiraConfigured() {
+    try {
+      jiraConfigured = (await api.getJiraConfig()) !== null;
+    } catch {
+      // Unknown configuration state should not trigger the first-run card.
+      jiraConfigured = null;
+    }
+  }
 
   // Helper to compare sessions for changes
   function sessionsChanged(oldSessions: TaskSession[], newSessions: TaskSession[]): boolean {
@@ -285,7 +224,7 @@
     return false;
   }
 
-  async function loadSessions(preserveExpandedWeeks = false) {
+  async function loadSessions() {
     const isInitialLoad = sessions.length === 0;
 
     try {
@@ -297,11 +236,7 @@
       }
       error = null;
 
-      // Preserve the current expanded weeks state if requested
-      const previousExpandedWeeks = preserveExpandedWeeks ? new Set(expandedWeeks) : null;
-
       const newSessions = await api.getAllSessions();
-      const newActiveTimer = await api.getActiveTimer();
 
       // Only update if data actually changed
       if (sessionsChanged(sessions, newSessions)) {
@@ -311,16 +246,23 @@
         console.log('Sessions unchanged, skipping re-render');
       }
 
-      // Always update active timer (lightweight)
-      activeTimer = newActiveTimer;
-
-      // Restore expanded weeks or auto-expand only the most recent week
-      if (previousExpandedWeeks && previousExpandedWeeks.size > 0) {
-        expandedWeeks = previousExpandedWeeks;
-      } else if (sessions.length > 0 && expandedWeeks.size === 0) {
+      // Default to expanding the current week once, on the first load that has
+      // sessions. Afterwards the user's expansion choices (including all
+      // collapsed) are preserved across refreshes.
+      if (!weeksInitialized && sessions.length > 0) {
+        weeksInitialized = true;
         const weeks = groupSessionsByWeek(sessions);
+        const months = groupWeeksByMonth(weeks);
+        if (months.length > 0) {
+          const now = new Date();
+          const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+          const currentMonth = months.find((month) => month.monthKey === currentMonthKey);
+          expandedMonths = new Set([currentMonth ? currentMonthKey : months[0].monthKey]);
+        }
         if (weeks.length > 0) {
-          expandedWeeks = new Set([weeks[0].weekKey]);
+          const currentWeekKey = getWeekStart(new Date()).toISOString().split('T')[0];
+          const currentWeek = weeks.find((week) => week.weekKey === currentWeekKey);
+          expandedWeeks = new Set([currentWeek ? currentWeekKey : weeks[0].weekKey]);
         }
       }
     } catch (e) {
@@ -356,6 +298,14 @@
     return `Week ${weekNumber} (${startStr} - ${endStr})`;
   }
 
+  function formatMonthLabel(monthKey: string): string {
+    const [year, month] = monthKey.split('-').map(Number);
+    return new Date(year, month - 1, 1).toLocaleDateString(undefined, {
+      month: 'long',
+      year: 'numeric',
+    });
+  }
+
   function groupSessionsByWeek(sessions: TaskSession[]): WeekGroup[] {
     const weeks = new Map<string, WeekGroup>();
 
@@ -363,11 +313,13 @@
       const startDate = new Date(session.start_date);
       const weekStart = getWeekStart(startDate);
       const weekKey = weekStart.toISOString().split('T')[0];
+      const monthKey = weekKey.slice(0, 7);
 
       if (!weeks.has(weekKey)) {
         weeks.set(weekKey, {
           weekKey,
           weekLabel: formatWeekLabel(weekStart),
+          monthKey,
           sessions: [],
           totalDuration: 0
         });
@@ -385,6 +337,36 @@
 
     // Sort weeks by date (most recent first)
     return Array.from(weeks.values()).sort((a, b) => b.weekKey.localeCompare(a.weekKey));
+  }
+
+  function groupWeeksByMonth(weeks: WeekGroup[]): MonthGroup[] {
+    const months = new Map<string, MonthGroup>();
+    weeks.forEach((week) => {
+      if (!months.has(week.monthKey)) {
+        months.set(week.monthKey, {
+          monthKey: week.monthKey,
+          monthLabel: formatMonthLabel(week.monthKey),
+          weeks: [],
+          sessionCount: 0,
+          totalDuration: 0,
+        });
+      }
+      const month = months.get(week.monthKey)!;
+      month.weeks.push(week);
+      month.sessionCount += week.sessions.length;
+      month.totalDuration += week.totalDuration;
+    });
+    return Array.from(months.values()).sort((a, b) => b.monthKey.localeCompare(a.monthKey));
+  }
+
+  function toggleMonth(monthKey: string) {
+    const next = new Set(expandedMonths);
+    if (next.has(monthKey)) {
+      next.delete(monthKey);
+    } else {
+      next.add(monthKey);
+    }
+    expandedMonths = next;
   }
 
   function toggleWeek(weekKey: string) {
@@ -414,107 +396,222 @@
     return `${year}-${month}-${day}`;
   }
 
-  function parseFormDateTime(dateStr: string, timeStr: string): string {
-    const datetime = new Date(`${dateStr}T${timeStr}`);
-    if (Number.isNaN(datetime.getTime())) {
-      throw new Error('Invalid date or time');
+  function parseDateTime(dateStr: string, timeStr: string): Date | null {
+    if (!dateStr || !timeStr) {
+      return null;
     }
-    return datetime.toISOString();
+    const parsed = new Date(`${dateStr}T${timeStr}`);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
   }
 
-  function startEditingCell(sessionId: string, field: string, currentValue: string) {
-    editingCell = { sessionId, field };
-
-    if (field === 'start_date' || field === 'end_date') {
-      // Split datetime into date and time for editing
-      const dt = new Date(currentValue);
-      editingDate = formatLocalDate(dt);
-      // Always use 24-hour format for editing: HH:MM
-      const hours = dt.getHours().toString().padStart(2, '0');
-      const minutes = dt.getMinutes().toString().padStart(2, '0');
-      editingTime = `${hours}:${minutes}`;
-      editingOriginalDate = editingDate;
-      editingOriginalTime = editingTime;
-      editingValue = '';
-    } else {
-      editingValue = currentValue;
-      editingDate = '';
-      editingTime = '';
-      editingOriginalDate = '';
-      editingOriginalTime = '';
-    }
+  function formatLocalTime(dt: Date): string {
+    const hours = dt.getHours().toString().padStart(2, '0');
+    const minutes = dt.getMinutes().toString().padStart(2, '0');
+    return `${hours}:${minutes}`;
   }
 
-  function cancelEditingCell() {
-    editingCell = null;
-    editingValue = '';
-    editingDate = '';
-    editingTime = '';
-    editingOriginalDate = '';
-    editingOriginalTime = '';
-  }
+  function startEditingCell(session: TaskSession, field: 'start' | 'comment' | 'issue') {
+    if (cellSaving) return;
+    cellError = null;
+    editingCell = { sessionId: session.id, field };
 
-  async function saveCell(sessionId: string, field: string) {
-    try {
-      const session = sessions.find(s => s.id === sessionId);
-      if (!session) return;
-
-      let startDate = session.start_date;
-      let endDate = session.end_date;
-      let comment = session.comment;
-
-      if (field === 'start_date' || field === 'end_date') {
-        const valueChanged = editingDate !== editingOriginalDate || editingTime !== editingOriginalTime;
-        if (valueChanged) {
-          // Combine date and time
-          const datetime = parseFormDateTime(editingDate, editingTime);
-          if (field === 'start_date') {
-            startDate = datetime;
-          } else {
-            endDate = datetime;
-          }
-        }
-      } else if (field === 'comment') {
-        comment = editingValue;
+    if (field === 'start') {
+      const start = new Date(session.start_date);
+      editStartDate = formatLocalDate(start);
+      editStartTime = formatLocalTime(start);
+      if (session.end_date) {
+        const end = new Date(session.end_date);
+        editEndDate = formatLocalDate(end);
+        editEndTime = formatLocalTime(end);
+      } else {
+        editEndDate = '';
+        editEndTime = '';
       }
-
-      const warnings = await api.updateSession(
-        sessionId,
-        startDate,
-        endDate,
-        session.issue_key || null,
-        comment || null
-      );
-
-      // Emit event to refresh other views
-      console.log('SessionsView (saveCell) emitting session-updated event for', sessionId);
-      await emit('session-updated', { sessionId });
-
-      actionError = null;
-      syncError = null;
-      actionWarning = warnings.length > 0 ? warnings.join('\n') : null;
-      await loadSessions(true);
-      cancelEditingCell();
-
-      // Scroll to the updated session
-      setTimeout(() => scrollToSession(sessionId), 100);
-    } catch (e) {
-      console.error('Failed to update session:', e);
-      actionWarning = null;
-      actionError = `Failed to update session: ${errorMessage(e)}`;
-      // Drop the edit and reload so the previous values are shown again
-      cancelEditingCell();
-      await loadSessions(true);
+      editingOriginalStart = session.start_date;
+      editingOriginalEnd = session.end_date ?? '';
+      editingOriginalStartDate = editStartDate;
+      editingOriginalStartTime = editStartTime;
+      editingOriginalEndDate = editEndDate;
+      editingOriginalEndTime = editEndTime;
+      editingValue = '';
+    } else if (field === 'comment') {
+      editingValue = session.comment ?? '';
+    } else {
+      editingValue = session.issue_key ?? '';
     }
   }
 
-  function handleCellKeyDown(e: KeyboardEvent, sessionId: string, field: string) {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      saveCell(sessionId, field);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      cancelEditingCell();
+  function focusEditTrigger(sessionId: string, field: string) {
+    const rows = Array.from(document.querySelectorAll<HTMLElement>('tr[data-session-id]'));
+    const row = rows.find((element) => element.dataset.sessionId === sessionId);
+    row?.querySelector<HTMLElement>(`[data-edit-trigger="${field}"]`)?.focus();
+  }
+
+  function cancelEditingCell(restoreFocus = true) {
+    if (cellSaving) return;
+    const current = editingCell;
+    editingCell = null;
+    cellError = null;
+    editingValue = '';
+    editStartDate = '';
+    editStartTime = '';
+    editEndDate = '';
+    editEndTime = '';
+    if (restoreFocus && current) {
+      void tick().then(() => focusEditTrigger(current.sessionId, current.field));
+    }
+  }
+
+  function handleInlineWindowKeydown(event: KeyboardEvent) {
+    if (!editingCell || event.key !== 'Escape' || event.defaultPrevented) {
+      return;
+    }
+    const editor = inlineEditorEl;
+    const target = event.target;
+    if (!editor || !(target instanceof Node) || !editor.contains(target)) {
+      return;
+    }
+    if (
+      showEditor ||
+      bulkAction !== null ||
+      get(hiddenSessionsDrawerOpen) ||
+      get(syncDialogOpen)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    cancelEditingCell();
+  }
+
+  function setCellError(sessionId: string, field: string, message: string) {
+    cellError = { sessionId, field, message };
+  }
+
+  async function finishCellUpdate(sessionId: string, warnings: string[], field: string) {
+    await emit('session-updated', { sessionId });
+    if (warnings.length > 0) {
+      pushToast(`Saved with warnings: ${warnings.join('; ')}`, 'info');
+    }
+    cancelEditingCell(false);
+    await loadSessions();
+    void tick().then(() => focusEditTrigger(sessionId, field));
+    setTimeout(() => scrollToSession(sessionId), 100);
+  }
+
+  async function saveStartCell(session: TaskSession) {
+    if (cellSaving) return;
+    cellError = null;
+    if (!editStartDate || !editStartTime) {
+      setCellError(session.id, 'start', 'Start date and time are required.');
+      return;
+    }
+    const start = parseDateTime(editStartDate, editStartTime);
+    if (!start) {
+      setCellError(session.id, 'start', 'Enter a valid start date and time.');
+      return;
+    }
+    const isActive = session.end_date === null;
+    const hasEndDate = editEndDate.trim() !== '';
+    const hasEndTime = editEndTime.trim() !== '';
+    if (!isActive && hasEndDate !== hasEndTime) {
+      setCellError(session.id, 'start', 'Enter both end date and time, or leave both empty.');
+      return;
+    }
+    if (!isActive && (!hasEndDate || !hasEndTime)) {
+      setCellError(session.id, 'start', 'End date and time are required.');
+      return;
+    }
+    let end: Date | null = null;
+    if (!isActive && hasEndDate && hasEndTime) {
+      end = parseDateTime(editEndDate, editEndTime);
+      if (!end) {
+        setCellError(session.id, 'start', 'Enter a valid end date and time.');
+        return;
+      }
+      if (end.getTime() <= start.getTime()) {
+        setCellError(session.id, 'start', 'End must be after start.');
+        return;
+      }
+    }
+
+    const startUnchanged =
+      editStartDate === editingOriginalStartDate && editStartTime === editingOriginalStartTime;
+    const startIso = startUnchanged ? editingOriginalStart : start.toISOString();
+    const endUnchanged =
+      hasEndDate &&
+      editEndDate === editingOriginalEndDate &&
+      editEndTime === editingOriginalEndTime &&
+      editingOriginalEnd !== '';
+    let endIso: string | null;
+    if (isActive || !hasEndDate) {
+      endIso = null;
+    } else if (endUnchanged) {
+      endIso = editingOriginalEnd;
+    } else {
+      endIso = end ? end.toISOString() : null;
+    }
+
+    cellSaving = true;
+    try {
+      const warnings = await api.updateSession(
+        session.id,
+        startIso,
+        endIso,
+        session.issue_key || null,
+        session.comment || null
+      );
+      cellSaving = false;
+      await finishCellUpdate(session.id, warnings, 'start');
+    } catch (e) {
+      cellSaving = false;
+      setCellError(session.id, 'start', `Failed to update session: ${errorMessage(e)}`);
+    }
+  }
+
+  async function saveCommentCell(session: TaskSession) {
+    if (cellSaving) return;
+    cellError = null;
+    const comment = editingValue.trim() ? editingValue.trim() : null;
+    cellSaving = true;
+    try {
+      const warnings = await api.updateSession(
+        session.id,
+        session.start_date,
+        session.end_date,
+        session.issue_key || null,
+        comment
+      );
+      cellSaving = false;
+      await finishCellUpdate(session.id, warnings, 'comment');
+    } catch (e) {
+      cellSaving = false;
+      setCellError(session.id, 'comment', `Failed to update comment: ${errorMessage(e)}`);
+    }
+  }
+
+  async function saveIssueCell(session: TaskSession) {
+    if (cellSaving) return;
+    cellError = null;
+    const issueKey = editingValue.trim();
+    cellSaving = true;
+    try {
+      let warnings: string[] = [];
+      if (issueKey) {
+        warnings = await api.assignIssueToSession(session.id, issueKey);
+      } else {
+        warnings = await api.updateSession(
+          session.id,
+          session.start_date,
+          session.end_date,
+          null,
+          session.comment || null
+        );
+      }
+      cellSaving = false;
+      await finishCellUpdate(session.id, warnings, 'issue');
+    } catch (e) {
+      cellSaving = false;
+      setCellError(session.id, 'issue', `Failed to update issue key: ${errorMessage(e)}`);
     }
   }
 
@@ -531,28 +628,32 @@
     selectedIds = next;
   }
 
-  function formatDate(dateStr: string | null): string {
+  function formatDateOnly(dateStr: string | null): string {
     if (!dateStr) return '';
     const date = new Date(dateStr);
-    // Use system locale (undefined) to respect user's regional settings
+    if (Number.isNaN(date.getTime())) return dateStr;
     return new Intl.DateTimeFormat(undefined, {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: !use24Hour, // Use preference from store
     }).format(date);
   }
 
-  function formatDuration(startDate: string, endDate: string | null): string {
-    const start = new Date(startDate);
-    const end = endDate ? new Date(endDate) : new Date();
-    const diff = end.getTime() - start.getTime();
-    const hours = Math.floor(diff / 3600000);
-    const minutes = Math.floor((diff % 3600000) / 60000);
-    const seconds = Math.floor((diff % 60000) / 1000);
-    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  function formatTime(dateStr: string | null): string {
+    if (!dateStr) return '';
+    const date = new Date(dateStr);
+    if (Number.isNaN(date.getTime())) return '';
+    return new Intl.DateTimeFormat(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: !use24Hour,
+    }).format(date);
+  }
+
+  function endTimeLabel(session: TaskSession): string {
+    if (session.end_date) return `to ${formatTime(session.end_date)}`;
+    if (session.in_progress) return 'running';
+    return 'no end time';
   }
 
   function scrollToSession(sessionId: string) {
@@ -565,55 +666,93 @@
     }
   }
 
-  function handleDelete() {
-    console.log('handleDelete called, selectedIds:', Array.from(selectedIds));
+  function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
+    return `${count} ${count === 1 ? singular : pluralForm}`;
+  }
 
-    if (selectedIds.size === 0) {
-      console.log('No sessions selected, returning');
-      return;
+  const selectedGroups = $derived(splitSelectedSessions(sessions, selectedIds));
+  const deleteTargetGroups = $derived(splitSelectedSessions(sessions, bulkTargetIds));
+
+  const deleteDialogTitle = $derived(
+    bulkAction === 'remove' ? 'Remove from this app?' : 'Delete from Jira?'
+  );
+  const deleteDialogConfirmLabel = $derived(
+    bulkAction === 'remove' ? 'Remove from this app' : 'Delete from Jira'
+  );
+  const deleteDialogMessage = $derived.by(() => {
+    if (bulkAction === 'remove') {
+      const count = bulkTargetIds.length;
+      return `Remove ${plural(count, 'session')} from this app?\nRemoves from this app only; Jira is not changed.`;
     }
+    if (bulkAction === 'jira') {
+      const { mirrors, drafts } = deleteTargetGroups;
+      const lines = [
+        'Permanently deletes linked worklogs in Jira. Cannot be undone.',
+        '',
+        `Jira worklogs (${mirrors.length}):`,
+        ...mirrors.map(
+          (session) =>
+            `• ${session.issue_key || '(no issue key)'} — ${formatDateOnly(session.start_date)} — ${formatDurationSeconds(sessionDurationSeconds(session))}`
+        ),
+      ];
+      if (drafts.length > 0) {
+        lines.push(
+          '',
+          `${plural(drafts.length, 'draft session')} ${drafts.length === 1 ? 'has' : 'have'} no Jira worklog and will be removed from this app only.`
+        );
+      }
+      return lines.join('\n');
+    }
+    return '';
+  });
 
-    // Show custom confirmation modal
-    sessionsToDelete = Array.from(selectedIds);
-    deleteStep = 'choice';
-    deleteError = null;
-    showDeleteConfirmation = true;
+  function requestBulkAction(action: 'remove' | 'jira') {
+    if (selectedIds.size === 0 || deleting) return;
+    if (action === 'jira' && !get(preferences).confirmJiraDelete) {
+      // Skipping confirmation is only safe for pure mirror selections; mixed
+      // selections also remove local drafts, which must be confirmed.
+      const { drafts } = splitSelectedSessions(sessions, selectedIds);
+      if (drafts.length === 0) {
+        void deleteSelectedFromJiraWithoutConfirm();
+        return;
+      }
+    }
+    bulkTargetIds = Array.from(selectedIds);
+    bulkError = null;
+    bulkAction = action;
   }
 
-  function cancelDelete() {
+  function cancelBulkAction() {
     if (deleting) return;
-    console.log('Delete cancelled');
-    showDeleteConfirmation = false;
-    sessionsToDelete = [];
-    deleteStep = 'choice';
-    deleteError = null;
+    bulkAction = null;
+    bulkTargetIds = [];
+    bulkError = null;
   }
 
-  function getSessionsToDelete(allSessions: TaskSession[]): TaskSession[] {
-    return allSessions.filter(s => sessionsToDelete.includes(s.id));
+  function clearSelection() {
+    selectedIds = new Set();
   }
 
-  function getMirrorsToDelete(allSessions: TaskSession[]): TaskSession[] {
-    return getSessionsToDelete(allSessions).filter(s => !!s.tracker_worklog_id);
-  }
-
-  function getDraftsToDelete(allSessions: TaskSession[]): TaskSession[] {
-    return getSessionsToDelete(allSessions).filter(s => !s.tracker_worklog_id);
-  }
-
-  function nearestRemainingSessionId(): string | null {
-    if (sessionsToDelete.length === 0) return null;
-    const firstDeletedId = sessionsToDelete[0];
+  function nearestRemainingSessionId(ids: string[]): string | null {
+    if (ids.length === 0) return null;
+    const firstDeletedId = ids[0];
     const sessionIndex = sessions.findIndex(s => s.id === firstDeletedId);
     if (sessionIndex >= 0) {
-      if (sessionIndex + 1 < sessions.length && !sessionsToDelete.includes(sessions[sessionIndex + 1].id)) {
+      if (sessionIndex + 1 < sessions.length && !ids.includes(sessions[sessionIndex + 1].id)) {
         return sessions[sessionIndex + 1].id;
       }
-      if (sessionIndex - 1 >= 0 && !sessionsToDelete.includes(sessions[sessionIndex - 1].id)) {
+      if (sessionIndex - 1 >= 0 && !ids.includes(sessions[sessionIndex - 1].id)) {
         return sessions[sessionIndex - 1].id;
       }
     }
     return null;
+  }
+
+  function sessionDeleteLabel(id: string): string {
+    const session = sessions.find(s => s.id === id);
+    if (!session) return id;
+    const date = formatDateOnly(session.start_date);
+    return session.issue_key ? `${session.issue_key} (${date})` : date || id;
   }
 
   async function deleteSessionsWithScope(ids: string[], scope: 'local' | 'jira'): Promise<string[]> {
@@ -622,1829 +761,1250 @@
       try {
         await api.deleteSession(id, scope);
       } catch (e) {
-        errors.push(`${id}: ${errorMessage(e)}`);
+        errors.push(`${sessionDeleteLabel(id)}: ${errorMessage(e)}`);
       }
     }
     return errors;
   }
 
   async function refreshAfterDelete(): Promise<void> {
-    await loadSessions(true);
-    if (showHidden) await loadHiddenSessions();
+    await loadSessions();
   }
 
-  async function finishDelete(nearestSessionId: string | null): Promise<void> {
-    showDeleteConfirmation = false;
-    sessionsToDelete = [];
-    deleteStep = 'choice';
-    deleteError = null;
+  function focusSessionRow(sessionId: string) {
+    const row = document.querySelector<HTMLElement>(`tr[data-session-id="${sessionId}"]`);
+    row?.querySelector<HTMLElement>('input[type="checkbox"], [data-edit-trigger]')?.focus();
+  }
+
+  async function finishDelete(nearestSessionId: string | null, message: string): Promise<void> {
+    bulkAction = null;
+    bulkTargetIds = [];
+    bulkError = null;
     selectedIds = new Set();
-    actionError = null;
-    actionWarning = null;
-    syncError = null;
     await emit('session-updated', { sessionId: null });
     await refreshAfterDelete();
+    pushToast(message, 'success');
     if (nearestSessionId) {
-      setTimeout(() => scrollToSession(nearestSessionId), 100);
+      setTimeout(() => {
+        scrollToSession(nearestSessionId);
+        focusSessionRow(nearestSessionId);
+      }, 100);
     }
   }
 
   async function handleDeleteFailure(errors: string[]): Promise<void> {
-    deleteError = errors.join('\n');
     await refreshAfterDelete();
-    // Keep only still-existing sessions in the dialog
     const remainingIds = new Set(sessions.map(s => s.id));
-    sessionsToDelete = sessionsToDelete.filter(id => remainingIds.has(id));
+    bulkTargetIds = bulkTargetIds.filter(id => remainingIds.has(id));
     selectedIds = new Set(Array.from(selectedIds).filter(id => remainingIds.has(id)));
-    if (sessionsToDelete.length === 0) {
-      showDeleteConfirmation = false;
-      deleteStep = 'choice';
+    if (bulkTargetIds.length === 0) {
+      bulkAction = null;
+      bulkError = null;
+      pushToast(`Delete failed: ${errors.join('; ')}`, 'error');
+      return;
     }
-  }
-
-  async function confirmLocalDelete() {
-    if (deleting) return;
-    deleting = true;
-    deleteError = null;
-    try {
-      const nearestSessionId = nearestRemainingSessionId();
-      const ids = [...sessionsToDelete];
-      const errors = await deleteSessionsWithScope(ids, 'local');
-      if (errors.length > 0) {
-        await handleDeleteFailure(errors);
-        return;
+    if (bulkAction === 'jira') {
+      const remaining = splitSelectedSessions(sessions, bulkTargetIds);
+      if (remaining.mirrors.length === 0) {
+        bulkAction = 'remove';
       }
-      await finishDelete(nearestSessionId);
-    } finally {
-      deleting = false;
     }
+    bulkError = errors.join('\n');
   }
 
-  async function confirmJiraDelete() {
-    if (deleting) return;
-    deleting = true;
-    deleteError = null;
-    try {
-      const nearestSessionId = nearestRemainingSessionId();
-      const selected = getSessionsToDelete(sessions);
-      const mirrorIds = selected.filter(s => !!s.tracker_worklog_id).map(s => s.id);
-      const draftIds = selected.filter(s => !s.tracker_worklog_id).map(s => s.id);
-      const errors: string[] = [];
+  async function runBulkDelete(
+    action: 'remove' | 'jira',
+    ids: string[]
+  ): Promise<{ errors: string[]; message: string; nearestSessionId: string | null }> {
+    const nearestSessionId = nearestRemainingSessionId(ids);
+    const groups = splitSelectedSessions(sessions, ids);
+    let errors: string[] = [];
+    let message = '';
+
+    if (action === 'remove') {
+      errors = await deleteSessionsWithScope(ids, 'local');
+      message = `Removed ${plural(ids.length, 'session')} from this app`;
+    } else {
+      const mirrorIds = groups.mirrors.map(s => s.id);
+      const draftIds = groups.drafts.map(s => s.id);
       errors.push(...await deleteSessionsWithScope(mirrorIds, 'jira'));
       if (draftIds.length > 0) {
         errors.push(...await deleteSessionsWithScope(draftIds, 'local'));
       }
+      const parts: string[] = [];
+      if (groups.mirrors.length > 0) {
+        parts.push(`Deleted ${plural(groups.mirrors.length, 'worklog')} from Jira`);
+      }
+      if (groups.drafts.length > 0) {
+        parts.push(`removed ${plural(groups.drafts.length, 'draft')} from this app`);
+      }
+      message = parts.join(' and ');
+    }
+
+    return { errors, message, nearestSessionId };
+  }
+
+  async function confirmBulkDelete() {
+    if (deleting || !bulkAction) return;
+    const action = bulkAction;
+    deleting = true;
+    bulkError = null;
+    try {
+      const ids = [...bulkTargetIds];
+      const { errors, message, nearestSessionId } = await runBulkDelete(action, ids);
       if (errors.length > 0) {
         await handleDeleteFailure(errors);
         return;
       }
-      await finishDelete(nearestSessionId);
+      await finishDelete(nearestSessionId, message);
     } finally {
       deleting = false;
     }
   }
 
-  function startEditingIssueKey(sessionId: string) {
-    currentEditingSessionId = sessionId;
-    showIssueSelector = true;
-  }
-
-  // Issue selector for the add/edit modal
-  let showModalIssueSelector = $state(false);
-
-  function handleModalIssueSelect(issueKey: string | null) {
-    editForm.issueKey = issueKey || '';
-    showModalIssueSelector = false;
-  }
-
-  function handleModalIssueCancel() {
-    showModalIssueSelector = false;
-  }
-
-  async function handleIssueSelect(issueKey: string | null) {
-    if (!currentEditingSessionId) return;
-    const sessionId = currentEditingSessionId;
-
+  async function deleteSelectedFromJiraWithoutConfirm() {
+    if (deleting) return;
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    deleting = true;
+    bulkError = null;
     try {
-      let warnings: string[] = [];
-      if (issueKey) {
-        warnings = await api.assignIssueToSession(sessionId, issueKey);
-      } else {
-        // Remove issue assignment
-        const session = sessions.find(s => s.id === sessionId);
-        if (session) {
-          warnings = await api.updateSession(
-            sessionId,
-            session.start_date,
-            session.end_date,
-            null,
-            session.comment || null
-          );
-        }
+      const { errors, message, nearestSessionId } = await runBulkDelete('jira', ids);
+      if (errors.length > 0) {
+        await refreshAfterDelete();
+        const remainingIds = new Set(sessions.map(s => s.id));
+        selectedIds = new Set(Array.from(selectedIds).filter(id => remainingIds.has(id)));
+        pushToast(`Delete failed: ${errors.join('; ')}`, 'error');
+        return;
       }
-
-      showIssueSelector = false;
-      currentEditingSessionId = null;
-
-      // Emit event to refresh other views
-      console.log('SessionsView (handleIssueSelect) emitting session-updated event for', sessionId);
-      actionError = null;
-      syncError = null;
-      actionWarning = warnings.length > 0 ? warnings.join('\n') : null;
-      await emit('session-updated', { sessionId });
-
-      await loadSessions(true);
-
-      // Scroll to the updated session
-      setTimeout(() => scrollToSession(sessionId), 100);
-    } catch (e) {
-      console.error('Failed to update issue key:', e);
-      actionWarning = null;
-      actionError = `Error updating issue key: ${errorMessage(e)}`;
-      showIssueSelector = false;
-      currentEditingSessionId = null;
-      await loadSessions(true);
+      await finishDelete(nearestSessionId, message);
+    } finally {
+      deleting = false;
     }
-  }
-
-  function handleIssueCancel() {
-    showIssueSelector = false;
-    currentEditingSessionId = null;
   }
 
   function openAddModal() {
     editingSession = null;
-    editError = null;
-    const now = new Date();
-    const today = formatLocalDate(now);
-    const time = now.toTimeString().slice(0, 5);
-    editForm = {
-      startDate: today,
-      startTime: time,
-      endDate: today,
-      endTime: time,
-      issueKey: '',
-      comment: ''
-    };
-    showEditModal = true;
+    showEditor = true;
   }
 
-  function openEditModal() {
-    if (selectedIds.size !== 1) return;
-    const sessionId = Array.from(selectedIds)[0];
-    const session = sessions.find(s => s.id === sessionId);
-    if (!session) return;
-
-    editingSession = session;
-    editError = null;
-    const start = new Date(session.start_date);
-    const end = session.end_date ? new Date(session.end_date) : new Date();
-
-    const startDate = formatLocalDate(start);
-    const startTime = start.toTimeString().slice(0, 5);
-    const endDate = formatLocalDate(end);
-    const endTime = end.toTimeString().slice(0, 5);
-
-    editForm = {
-      startDate,
-      startTime,
-      endDate,
-      endTime,
-      issueKey: session.issue_key || '',
-      comment: session.comment || ''
-    };
-    editOriginal = { startDate, startTime, endDate, endTime };
-    showEditModal = true;
-  }
-
-  function closeEditModal() {
-    showEditModal = false;
+  function closeEditor() {
+    showEditor = false;
     editingSession = null;
-    editError = null;
   }
 
-  async function saveSession() {
-    editError = null;
+  async function handleSessionSaved(saved: TaskSession) {
+    showEditor = false;
+    editingSession = null;
+    await emit('session-updated', { sessionId: saved.id });
+    const start = new Date(saved.start_date);
+    if (!Number.isNaN(start.getTime())) {
+      const weekKey = getWeekStart(start).toISOString().split('T')[0];
+      expandedMonths = new Set(expandedMonths).add(weekKey.slice(0, 7));
+      expandedWeeks = new Set(expandedWeeks).add(weekKey);
+    }
+    await loadSessions();
+    setTimeout(() => scrollToSession(saved.id), 100);
+  }
+
+  function clearFilters() {
+    clearSessionFilters();
+    selectedIds = new Set();
+  }
+
+  function goToTimer() {
+    requestStartTimer();
+  }
+
+  function goToSettings() {
+    window.location.hash = '#/settings';
+  }
+
+  function dismissFirstRunCard() {
     try {
-      let startDateTime: string;
-      let endDateTime: string | null;
-      let warnings: string[] = [];
-
-      if (editingSession) {
-        // Preserve exact original timestamps when the time inputs were not changed
-        const startChanged = editForm.startDate !== editOriginal.startDate || editForm.startTime !== editOriginal.startTime;
-        const endChanged = editForm.endDate !== editOriginal.endDate || editForm.endTime !== editOriginal.endTime;
-        startDateTime = startChanged
-          ? parseFormDateTime(editForm.startDate, editForm.startTime)
-          : editingSession.start_date;
-        endDateTime = endChanged
-          ? (editForm.endDate && editForm.endTime
-              ? parseFormDateTime(editForm.endDate, editForm.endTime)
-              : null)
-          : editingSession.end_date;
-
-        // Update existing session (mirrors write through to Jira)
-        warnings = await api.updateSession(
-          editingSession.id,
-          startDateTime,
-          endDateTime,
-          editForm.issueKey || null,
-          editForm.comment || null
-        );
-        await emit('session-updated', { sessionId: editingSession.id });
-      } else {
-        // Add new session
-        startDateTime = parseFormDateTime(editForm.startDate, editForm.startTime);
-        endDateTime = editForm.endDate && editForm.endTime
-          ? parseFormDateTime(editForm.endDate, editForm.endTime)
-          : null;
-        await api.addSession(
-          startDateTime,
-          endDateTime,
-          editForm.issueKey || null,
-          editForm.comment || null
-        );
-      }
-
-      closeEditModal();
-      actionError = null;
-      syncError = null;
-      actionWarning = warnings.length > 0 ? warnings.join('\n') : null;
-      await loadSessions();
-    } catch (e) {
-      editError = `Error saving session: ${errorMessage(e)}`;
-      // Reload so the modal/form does not hide the previous stored values
-      await loadSessions(true);
+      localStorage.setItem(FIRST_RUN_DISMISSED_KEY, 'true');
+    } catch {
+      // Storage may be unavailable; keep the card dismissed in memory.
     }
+    firstRunDismissed = true;
   }
 
-  // ============== Sync Panel (mirror/draft model) ==============
-
-  function openSyncPanel() {
-    showSyncPanel = true;
-    linkError = null;
-    confirmLink = null;
+  function closeHiddenDrawer() {
+    hiddenSessionsDrawerOpen.set(false);
   }
 
-  function closeSyncPanel() {
-    showSyncPanel = false;
-    showSyncOptions = false;
-    confirmLink = null;
-    linkError = null;
+  async function handleHiddenChanged() {
+    await emit('session-updated', { sessionId: null });
+    await loadSessions();
   }
 
-  function toggleSyncOptions() {
-    if (syncing) return;
-    showSyncOptions = !showSyncOptions;
-  }
+  const filteredSessions = $derived(
+    filterSessions(sessions, { query: $sessionSearchQuery, filter: $sessionFilter })
+  );
+  const visibleWeeks = $derived(groupSessionsByWeek(filteredSessions));
+  const visibleMonths = $derived(groupWeeksByMonth(visibleWeeks));
+  const hasActiveFilter = $derived(
+    $sessionFilter !== 'all' || $sessionSearchQuery.trim() !== ''
+  );
+  const isMonthExpanded = (monthKey: string) =>
+    hasActiveFilter || expandedMonths.has(monthKey);
+  const isWeekExpanded = (weekKey: string) => hasActiveFilter || expandedWeeks.has(weekKey);
+  const showFirstRun = $derived(
+    !loading &&
+      !error &&
+      sessions.length === 0 &&
+      jiraConfigured === false &&
+      !firstRunDismissed
+  );
 
-  async function refreshForRange(days: number | null): Promise<RefreshResult> {
-    return days === null ? api.refreshAllFromJira() : api.refreshFromJira(days);
-  }
-
-  // Used after linking a draft so the linked mirror is refreshed with the
-  // currently selected history range.
-  async function runRefresh(days: number | null = null) {
-    if (syncing) return;
-    syncing = true;
-    syncPhase = 'download';
-    refreshError = null;
-    refreshResult = null;
-    pushError = null;
-    pushResult = null;
-    linkError = null;
-    confirmLink = null;
-    try {
-      refreshResult = await refreshForRange(days);
-      syncError = null;
-      actionError = null;
-      actionWarning = null;
-      await emit('session-updated', { sessionId: null });
-      await loadSessions(true);
-      if (showHidden) await loadHiddenSessions();
-    } catch (e) {
-      refreshError = errorMessage(e);
-    } finally {
-      syncing = false;
-      syncPhase = 'idle';
-    }
-  }
-
-  async function runSyncFromOptions() {
-    if (syncing) return;
-    const range = SYNC_RANGES[syncRangeIndex];
-    syncing = true;
-    syncPhase = 'download';
-    refreshError = null;
-    refreshResult = null;
-    pushError = null;
-    pushResult = null;
-    linkError = null;
-    confirmLink = null;
-    try {
-      refreshResult = await refreshForRange(range.days);
-      syncError = null;
-      actionError = null;
-      actionWarning = null;
-      await emit('session-updated', { sessionId: null });
-      await loadSessions(true);
-      if (showHidden) await loadHiddenSessions();
-      if (alsoUploadDrafts) {
-        syncPhase = 'upload';
-        pushResult = await api.pushDrafts([]);
-        await emit('session-updated', { sessionId: null });
-        await loadSessions(true);
-      }
-      showSyncOptions = false;
-    } catch (e) {
-      if (syncPhase === 'upload') {
-        pushError = errorMessage(e);
-      } else {
-        refreshError = errorMessage(e);
-      }
-    } finally {
-      syncing = false;
-      syncPhase = 'idle';
-    }
-  }
-
-  function getPotentialMatches(refresh: RefreshResult | null, push: PushResult | null): PotentialMatch[] {
-    const seen = new Set<string>();
-    const matches: PotentialMatch[] = [];
-    for (const match of [...(refresh?.potential_matches ?? []), ...(push?.potential_matches ?? [])]) {
-      if (!seen.has(match.local_id)) {
-        seen.add(match.local_id);
-        matches.push(match);
-      }
-    }
-    return matches;
-  }
-
-  function removePotentialMatch(localId: string) {
-    if (refreshResult) {
-      refreshResult = {
-        ...refreshResult,
-        potential_matches: refreshResult.potential_matches.filter(m => m.local_id !== localId)
-      };
-    }
-    if (pushResult) {
-      pushResult = {
-        ...pushResult,
-        potential_matches: pushResult.potential_matches.filter(m => m.local_id !== localId),
-        skipped: pushResult.skipped.filter(s => s.local_id !== localId)
-      };
-    }
-  }
-
-  function localDurationSecs(session: TaskSession): number | null {
-    if (!session.end_date) return null;
-    const ms = new Date(session.end_date).getTime() - new Date(session.start_date).getTime();
-    if (!Number.isFinite(ms)) return null;
-    return Math.round(ms / 1000);
-  }
-
-  function computeLinkDiffs(match: PotentialMatch, local: TaskSession | undefined): LinkDiff[] {
-    const diffs: LinkDiff[] = [];
-    if (!local) {
-      diffs.push({
-        field: 'Draft',
-        local: '(local draft not loaded)',
-        remote: `${match.issue_key} · ${formatSyncDateTime(match.started_at)} · ${formatSyncDuration(match.duration_secs)}`
-      });
-      return diffs;
-    }
-    if ((local.issue_key || '') !== match.issue_key) {
-      diffs.push({ field: 'Issue', local: local.issue_key || '(none)', remote: match.issue_key });
-    }
-    const localStartMs = new Date(local.start_date).getTime();
-    const remoteStartMs = new Date(match.started_at).getTime();
-    if (Number.isNaN(localStartMs) || localStartMs !== remoteStartMs) {
-      diffs.push({
-        field: 'Start',
-        local: formatSyncDateTime(local.start_date),
-        remote: formatSyncDateTime(match.started_at)
-      });
-    }
-    const localDurationMs = local.end_date
-      ? new Date(local.end_date).getTime() - new Date(local.start_date).getTime()
-      : null;
-    if (localDurationMs === null || !Number.isFinite(localDurationMs) || localDurationMs !== match.duration_secs * 1000) {
-      const localDuration = localDurationSecs(local);
-      diffs.push({
-        field: 'Duration',
-        local: localDuration === null ? '—' : formatSyncDuration(localDuration),
-        remote: formatSyncDuration(match.duration_secs)
-      });
-    }
-    const localComment = (local.comment ?? '').trim();
-    const remoteComment = (match.comment ?? '').trim();
-    if (localComment !== remoteComment) {
-      diffs.push({
-        field: 'Comment',
-        local: localComment || '(no comment)',
-        remote: remoteComment || '(no comment)'
-      });
-    }
-    return diffs;
-  }
-
-  function requestLink(match: PotentialMatch) {
-    if (linkingId !== null) return;
-    const local = sessions.find(s => s.id === match.local_id);
-    const diffs = computeLinkDiffs(match, local);
-    linkError = null;
-    if (diffs.length > 0) {
-      confirmLink = { match, diffs };
-      return;
-    }
-    void linkMatch(match);
-  }
-
-  async function linkMatch(match: PotentialMatch) {
-    linkingId = match.local_id;
-    linkError = null;
-    try {
-      await api.linkDraft(match.local_id, match.provider_worklog_id);
-      confirmLink = null;
-      removePotentialMatch(match.local_id);
-      actionError = null;
-      syncError = null;
-      actionWarning = null;
-      await emit('session-updated', { sessionId: match.local_id });
-      // Refresh so the newly linked mirror matches Jira
-      await runRefresh(SYNC_RANGES[syncRangeIndex].days);
-      await loadSessions(true);
-    } catch (e) {
-      linkError = `Failed to link draft: ${errorMessage(e)}`;
-    } finally {
-      linkingId = null;
-    }
-  }
-
-  function confirmLinkMatch() {
-    if (confirmLink && linkingId === null) {
-      void linkMatch(confirmLink.match);
-    }
-  }
-
-  function cancelLinkMatch() {
-    if (linkingId !== null) return;
-    confirmLink = null;
-    linkError = null;
-  }
-
-  function describeSkip(skip: DraftSkip, allSessions: TaskSession[]): string {
-    const session = allSessions.find(s => s.id === skip.local_id);
-    const label = session
-      ? [session.issue_key || '(no issue)', formatSyncDateTime(session.start_date), session.comment || '']
-          .filter(Boolean)
-          .join(' · ')
-      : `Draft ${skip.local_id}`;
-    const reasons: Record<DraftSkipReason, string> = {
-      Active: 'timer is still running',
-      MissingIssueKey: 'no issue key assigned',
-      InvalidDuration: 'invalid duration',
-      PotentialMatch: 'possible duplicate in Jira — review below',
-      FetchFailed: 'could not check Jira for duplicates',
-      IssueNotFound: 'issue does not exist in Jira'
-    };
-    return `${label}: ${reasons[skip.reason] ?? skip.reason}`;
-  }
-
-  // ============== Hidden Sessions ==============
-
-  async function loadHiddenSessions() {
-    loadingHidden = true;
-    hiddenError = null;
-    try {
-      hiddenSessions = await api.getHiddenSessions();
-    } catch (e) {
-      hiddenError = errorMessage(e);
-    } finally {
-      loadingHidden = false;
-    }
-  }
-
-  async function toggleHidden() {
-    showHidden = !showHidden;
-    if (showHidden) {
-      await loadHiddenSessions();
-    }
-  }
-
-  async function restoreHiddenSession(id: string) {
-    restoringId = id;
-    hiddenError = null;
-    try {
-      await api.restoreSession(id);
-      actionError = null;
-      actionWarning = null;
-      syncError = null;
-      await emit('session-updated', { sessionId: id });
-      await loadHiddenSessions();
-      await loadSessions(true);
-    } catch (e) {
-      await loadHiddenSessions();
-      await loadSessions(true);
-      hiddenError = `Failed to restore session: ${errorMessage(e)}`;
-    } finally {
-      restoringId = null;
-    }
-  }
-
-  function formatSyncDuration(seconds: number): string {
-    if (!seconds) return '—';
-    const h = Math.floor(seconds / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    return h > 0 ? `${h}h ${m}m` : `${m}m`;
-  }
-
-  function formatSyncDateTime(dateStr: string): string {
-    const d = new Date(dateStr);
-    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  }
 </script>
 
+{#snippet pencilIcon()}
+  <svg class="pencil" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <path d="M12 20h9" />
+    <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+  </svg>
+{/snippet}
+
+<svelte:window onkeydown={handleInlineWindowKeydown} />
+
 <div class="sessions-view">
-  <div class="toolbar-container">
-    <div class="drag-spacer" data-tauri-drag-region></div>
-    <div class="button-group">
-      <button class="btn btn-sm variant-filled icon-button" onclick={openAddModal} title="Add">
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <line x1="12" y1="5" x2="12" y2="19"></line>
-          <line x1="5" y1="12" x2="19" y2="12"></line>
-        </svg>
-      </button>
-      <button
-        class="btn btn-sm variant-filled-error icon-button"
-        disabled={selectedIds.size === 0}
-        onclick={handleDelete}
-        title="Delete"
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polyline points="3 6 5 6 21 6"></polyline>
-          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-        </svg>
-      </button>
-      <button
-        class="btn btn-sm variant-filled icon-button sync-btn"
-        onclick={openSyncPanel}
-        disabled={syncing}
-        title="Sync with Jira"
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
-        </svg>
-      </button>
-      <button
-        class="btn btn-sm variant-filled icon-button"
-        onclick={toggleHidden}
-        title={showHidden ? 'Hide hidden sessions' : 'Show hidden sessions'}
-        aria-pressed={showHidden}
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
-          <circle cx="12" cy="12" r="3"/>
-        </svg>
-      </button>
-    </div>
-  </div>
-
-  {#if syncError}
-    <div class="sync-error-banner" role="alert">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0">
-        <circle cx="12" cy="12" r="10"/>
-        <line x1="12" y1="8" x2="12" y2="12"/>
-        <line x1="12" y1="16" x2="12.01" y2="16"/>
-      </svg>
-      <span>Jira sync error: {syncError}</span>
-      <a href="#/settings">Check settings</a>
-      <button class="banner-dismiss" onclick={() => syncError = null} title="Dismiss">✕</button>
-    </div>
-  {/if}
-
-  {#if actionError}
-    <div class="sync-error-banner" role="alert">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0">
-        <circle cx="12" cy="12" r="10"/>
-        <line x1="12" y1="8" x2="12" y2="12"/>
-        <line x1="12" y1="16" x2="12.01" y2="16"/>
-      </svg>
-      <span>{actionError}</span>
-      <button class="banner-dismiss" onclick={() => actionError = null} title="Dismiss">✕</button>
-    </div>
-  {/if}
-
-  {#if actionWarning}
-    <div class="sync-warning-banner" role="alert">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0">
-        <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-        <line x1="12" y1="9" x2="12" y2="13"/>
-        <line x1="12" y1="17" x2="12.01" y2="17"/>
-      </svg>
-      <span>Warning: {actionWarning}</span>
-      <button class="banner-dismiss" onclick={() => actionWarning = null} title="Dismiss">✕</button>
-    </div>
-  {/if}
-
-  {#if showHidden}
-    <div class="hidden-panel">
-      <div class="hidden-panel-header">
-        <span class="hidden-panel-title">Hidden sessions</span>
-        <button class="banner-dismiss" onclick={() => showHidden = false} title="Close hidden sessions">✕</button>
-      </div>
-      {#if hiddenError}
-        <div class="hidden-panel-error" role="alert">{hiddenError}</div>
-      {/if}
-      {#if loadingHidden}
-        <div class="hidden-panel-status"><span class="spinner"></span> Loading hidden sessions…</div>
-      {:else if hiddenSessions.length === 0}
-        <div class="hidden-panel-status">No hidden sessions.</div>
-      {:else}
-        {#each hiddenSessions as hidden (hidden.id)}
-          <div class="hidden-session-item">
-            <div class="sync-item-info">
-              <span class="sync-issue-tag">{hidden.issue_key || '(no issue)'}</span>
-              <span class="sync-item-date">{formatSyncDateTime(hidden.start_date)}</span>
-              {#if hidden.end_date}
-                <span class="sync-item-duration">{formatSyncDuration(localDurationSecs(hidden) ?? 0)}</span>
-              {/if}
-              {#if hidden.comment}<span class="sync-item-comment">{hidden.comment}</span>{/if}
-              {#if hidden.tracker_worklog_id}
-                <span class="sync-diff-note">worklog {hidden.tracker_worklog_id}</span>
-              {/if}
-            </div>
-            <button
-              class="sync-link-btn"
-              disabled={restoringId === hidden.id}
-              onclick={() => restoreHiddenSession(hidden.id)}
-            >
-              {restoringId === hidden.id ? 'Restoring…' : 'Restore'}
-            </button>
-          </div>
-        {/each}
-      {/if}
-    </div>
-  {/if}
-
   <div class="content">
-    {#if loading}
-      <div class="loading">Loading sessions...</div>
-    {:else if error}
-      <div class="error">Error: {error}</div>
-    {:else if sessions.length === 0}
-      <div class="empty">No sessions yet. Start a timer to create your first session!</div>
-    {:else}
-      <div class="table-container">
-        <table>
+    {#if selectedIds.size > 0}
+      <div class="bulk-bar" role="region" aria-label="Bulk actions">
+        <span class="bulk-count" aria-live="polite">{selectedIds.size} selected</span>
+        <div class="bulk-actions">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            onclick={() => requestBulkAction('remove')}
+          >
+            Remove from this app
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger"
+            disabled={selectedGroups.mirrors.length === 0}
+            aria-describedby={selectedGroups.mirrors.length === 0 ? 'bulk-jira-hint' : undefined}
+            title={selectedGroups.mirrors.length === 0
+              ? 'Drafts are not in Jira'
+              : 'Permanently delete linked worklogs from Jira'}
+            onclick={() => requestBulkAction('jira')}
+          >
+            Delete from Jira…
+          </button>
+          {#if selectedGroups.mirrors.length === 0}
+            <span id="bulk-jira-hint" class="bulk-hint">Drafts are not in Jira</span>
+          {/if}
+          <button type="button" class="btn btn-secondary" onclick={clearSelection}>
+            Clear
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    {#if loading && sessions.length === 0}
+      <div class="table-container" aria-busy="true">
+        <table class="sessions-table" aria-label="Sessions">
           <thead>
             <tr>
-              <th class="w-10"></th>
-              <th>Start Date</th>
-              <th>Time Codes</th>
-              <th class="w-12 text-center" title="Sync Status">Sync</th>
-              <th>Comment</th>
-              <th>End Date</th>
-              <th class="w-24">Duration</th>
+              <th class="col-select" scope="col"><span class="sr-only">Select</span></th>
+              <th class="col-start" scope="col">Start</th>
+              <th class="col-issue" scope="col">Issue / tag</th>
+              <th class="col-comment" scope="col">Comment</th>
+              <th class="col-duration" scope="col">Duration</th>
+              <th class="col-status" scope="col">Sync status</th>
             </tr>
           </thead>
           <tbody>
-            {#each groupSessionsByWeek(sessions) as week}
-            <!-- Week header row -->
-            <tr class="week-header" onclick={() => toggleWeek(week.weekKey)} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && toggleWeek(week.weekKey)}>
-              <td colspan="7">
-                <span class="week-toggle">{expandedWeeks.has(week.weekKey) ? '▼' : '▶'}</span>
-                <span class="week-label">{week.weekLabel}</span>
-                <span class="week-stats">{week.sessions.length} sessions · {formatHours(week.totalDuration)}</span>
-              </td>
-            </tr>
-            <!-- Sessions for this week (only if expanded) -->
-            {#if expandedWeeks.has(week.weekKey)}
-              {#each week.sessions as session}
-            <tr class={{ selected: selectedIds.has(session.id) }} data-session-id={session.id}>
-              <td>
-                <input
-                  type="checkbox"
-                  checked={selectedIds.has(session.id)}
-                  onchange={() => toggleSelection(session.id)}
-                />
-              </td>
-              <td
-                class="editable-cell"
-                onclick={() => startEditingCell(session.id, 'start_date', session.start_date)}
-                role="button"
-                tabindex="0"
-              >
-                {#if editingCell?.sessionId === session.id && editingCell?.field === 'start_date'}
-                  <div class="datetime-edit">
-                    <input
-                      type="date"
-                      bind:value={editingDate}
-                      onblur={() => saveCell(session.id, 'start_date')}
-                      onkeydown={(e) => handleCellKeyDown(e, session.id, 'start_date')}
-                      class="inline-edit-input date-input"
-                    />
-                    <input
-                      type="text"
-                      bind:value={editingTime}
-                      onblur={() => saveCell(session.id, 'start_date')}
-                      onkeydown={(e) => handleCellKeyDown(e, session.id, 'start_date')}
-                      class="inline-edit-input time-input"
-                      placeholder="HH:MM"
-                      pattern="[0-2][0-9]:[0-5][0-9]"
-                    />
-                  </div>
-                {:else}
-                  {formatDate(session.start_date)}
-                {/if}
-              </td>
-              <td>
-                <div class="tags">
-                  {#if session.issue_key}
-                    {const colors = $derived(getTagColor(session.issue_key))}
-                    <span
-                      class="tag issue-tag"
-                      style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow};"
-                      onclick={() => startEditingIssueKey(session.id)}
-                      onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session.id)}
-                      role="button"
-                      tabindex="0"
-                    >
-                      {session.issue_key}
-                    </span>
-                  {:else}
-                    <span class="tag no-issue-tag" onclick={() => startEditingIssueKey(session.id)} onkeydown={(e) => e.key === 'Enter' && startEditingIssueKey(session.id)} role="button" tabindex="0">
-                      + Assign issue
-                    </span>
-                  {/if}
-                  {#each session.time_codes as tc}
-                    {const colors = $derived(getTagColor(tc.name))}
-                    <span
-                      class="tag"
-                      style="background: {colors.bg}; color: {colors.text}; box-shadow: inset 0 1px 2px {colors.shadow}, inset 0 0 1px {colors.shadow};"
-                    >
-                      {tc.name}
-                    </span>
-                  {/each}
-                </div>
-              </td>
-              <td class="text-center sync-status-cell">
-                {#if session.in_progress}
-                  <span class="sync-icon in-progress" title="Timer in progress">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <circle cx="12" cy="12" r="10"/>
-                      <polyline points="12 6 12 12 16 14"/>
-                    </svg>
-                  </span>
-                {:else if session.synced_to_tracker}
-                  <span class="sync-icon synced" title="Mirror of a Jira worklog">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-                      <polyline points="20 6 9 17 4 12"/>
-                    </svg>
-                  </span>
-                {:else if session.issue_key}
-                  <span class="sync-icon unsynced" title="Local draft - upload from the Sync panel">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
-                    </svg>
-                  </span>
-                {:else}
-                  <span class="sync-icon no-issue" title="Draft without an issue key">—</span>
-                {/if}
-              </td>
-              <td
-                class="editable-cell"
-                onclick={() => startEditingCell(session.id, 'comment', session.comment || '')}
-                role="button"
-                tabindex="0"
-              >
-                {#if editingCell?.sessionId === session.id && editingCell?.field === 'comment'}
-                  <input
-                    type="text"
-                    bind:value={editingValue}
-                    onblur={() => saveCell(session.id, 'comment')}
-                    onkeydown={(e) => handleCellKeyDown(e, session.id, 'comment')}
-                    class="inline-edit-input"
-                  />
-                {:else}
-                  {session.comment || ''}
-                {/if}
-              </td>
-              <td
-                class="editable-cell"
-                onclick={() => startEditingCell(session.id, 'end_date', session.end_date || session.start_date)}
-                role="button"
-                tabindex="0"
-              >
-                {#if editingCell?.sessionId === session.id && editingCell?.field === 'end_date'}
-                  <div class="datetime-edit">
-                    <input
-                      type="date"
-                      bind:value={editingDate}
-                      onblur={() => saveCell(session.id, 'end_date')}
-                      onkeydown={(e) => handleCellKeyDown(e, session.id, 'end_date')}
-                      class="inline-edit-input date-input"
-                    />
-                    <input
-                      type="text"
-                      bind:value={editingTime}
-                      onblur={() => saveCell(session.id, 'end_date')}
-                      onkeydown={(e) => handleCellKeyDown(e, session.id, 'end_date')}
-                      class="inline-edit-input time-input"
-                      placeholder="HH:MM"
-                      pattern="[0-2][0-9]:[0-5][0-9]"
-                    />
-                  </div>
-                {:else}
-                  {formatDate(session.end_date)}
-                {/if}
-              </td>
-              <td>{formatDuration(session.start_date, session.end_date)}</td>
-            </tr>
-              {/each}
-            {/if}
-          {/each}
-        </tbody>
-      </table>
+            {#each Array(5) as _, index (index)}
+              <tr class="skeleton-row" aria-hidden="true">
+                <td class="col-select"><span class="skeleton skeleton-box"></span></td>
+                <td class="col-start">
+                  <span class="skeleton skeleton-line wide"></span>
+                  <span class="skeleton skeleton-line short"></span>
+                </td>
+                <td class="col-issue"><span class="skeleton skeleton-line wide"></span></td>
+                <td class="col-comment"><span class="skeleton skeleton-line wide"></span></td>
+                <td class="col-duration"><span class="skeleton skeleton-line short"></span></td>
+                <td class="col-status"><span class="skeleton skeleton-pill"></span></td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+        <span class="sr-only" role="status">Loading sessions…</span>
       </div>
+    {:else if error && sessions.length === 0}
+      <div class="state-panel" role="alert">
+        <p class="state-title">Couldn't load sessions</p>
+        <p class="state-detail">{error}</p>
+        <div class="state-actions">
+          <button type="button" class="btn btn-primary" onclick={() => void loadSessions()}>
+            Retry
+          </button>
+        </div>
+      </div>
+    {:else if sessions.length === 0}
+      {#if showFirstRun}
+        <FirstRunCard onConnect={goToSettings} onUseLocally={dismissFirstRunCard} />
+      {:else}
+        <div class="state-panel">
+          <p class="state-title">No sessions yet</p>
+          <p class="state-detail">
+            {#if firstRunDismissed && jiraConfigured === false}
+              Sessions without a Jira issue stay as local drafts on this computer until you connect
+              Jira.
+            {:else}
+              Start a timer or use Add session in the title bar to get started.
+            {/if}
+          </p>
+          <div class="state-actions">
+            <button type="button" class="btn btn-primary" onclick={goToTimer}>Start timer</button>
+          </div>
+        </div>
+      {/if}
+    {:else}
+      {#if error}
+        <div class="inline-error" role="alert">
+          <span>{error}</span>
+          <button type="button" class="btn btn-secondary" onclick={() => void loadSessions()}>
+            Retry
+          </button>
+        </div>
+      {/if}
+
+      {#if filteredSessions.length === 0}
+        <div class="state-panel">
+          <p class="state-title">No matching sessions</p>
+          <p class="state-detail">Try a different search or filter.</p>
+          <div class="state-actions">
+            <button type="button" class="btn btn-secondary" onclick={clearFilters}>
+              Clear search and filters
+            </button>
+          </div>
+        </div>
+      {:else}
+        <div class="table-container">
+          <table class="sessions-table" aria-label="Sessions">
+            <colgroup>
+              <col class="col-select" />
+              <col class="col-start" />
+              <col class="col-issue" />
+              <col class="col-comment" />
+              <col class="col-duration" />
+              <col class="col-status" />
+            </colgroup>
+            <tbody>
+              {#each visibleMonths as month (month.monthKey)}
+                <tr class="month-header">
+                  <td colspan="6">
+                    <button
+                      type="button"
+                      class="month-header-button"
+                      aria-expanded={isMonthExpanded(month.monthKey)}
+                      onclick={() => toggleMonth(month.monthKey)}
+                    >
+                      <span class="month-toggle" aria-hidden="true">
+                        {isMonthExpanded(month.monthKey) ? '▼' : '▶'}
+                      </span>
+                      <span class="month-label">{month.monthLabel}</span>
+                      <span class="month-stats">
+                        {month.weeks.length} {month.weeks.length === 1 ? 'week' : 'weeks'} · {month.sessionCount} sessions · {formatHours(month.totalDuration)}
+                      </span>
+                    </button>
+                  </td>
+                </tr>
+                {#if isMonthExpanded(month.monthKey)}
+                  {#each month.weeks as week (week.weekKey)}
+                    <tr class="week-header">
+                      <td colspan="6">
+                        <button
+                          type="button"
+                          class="week-header-button"
+                          aria-expanded={isWeekExpanded(week.weekKey)}
+                          onclick={() => toggleWeek(week.weekKey)}
+                        >
+                          <span class="week-toggle" aria-hidden="true">
+                            {isWeekExpanded(week.weekKey) ? '▼' : '▶'}
+                          </span>
+                          <span class="week-label">{week.weekLabel}</span>
+                          <span class="week-stats">
+                            {week.sessions.length} sessions · {formatHours(week.totalDuration)}
+                          </span>
+                        </button>
+                      </td>
+                    </tr>
+                    {#if isWeekExpanded(week.weekKey)}
+                  <tr class="column-header-row">
+                    <th class="col-select" scope="col"><span class="sr-only">Select</span></th>
+                    <th class="col-start" scope="col">Start</th>
+                    <th class="col-issue" scope="col">Issue / tag</th>
+                    <th class="col-comment" scope="col">Comment</th>
+                    <th class="col-duration" scope="col">Duration</th>
+                    <th class="col-status" scope="col">Sync status</th>
+                  </tr>
+                  {#each week.sessions as session (session.id)}
+                    <tr
+                      class={{ selected: selectedIds.has(session.id) }}
+                      data-session-id={session.id}
+                    >
+                      <td class="col-select">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(session.id)}
+                          aria-label={`Select session ${session.issue_key || formatDateOnly(session.start_date)}`}
+                          onchange={() => toggleSelection(session.id)}
+                        />
+                      </td>
+                      <td class="col-start">
+                        {#if editingCell?.sessionId === session.id && editingCell.field === 'start'}
+                          <form
+                            bind:this={inlineEditorEl}
+                            class="inline-editor start-editor"
+                            onsubmit={(event) => {
+                              event.preventDefault();
+                              void saveStartCell(session);
+                            }}
+                          >
+                            <div class="inline-field">
+                              <label class="sr-only" for={`edit-start-date-${session.id}`}>
+                                Start date
+                              </label>
+                              <input
+                                id={`edit-start-date-${session.id}`}
+                                class="input inline-input date-input"
+                                type="date"
+                                bind:value={editStartDate}
+                              />
+                              <label class="sr-only" for={`edit-start-time-${session.id}`}>
+                                Start time
+                              </label>
+                              <input
+                                id={`edit-start-time-${session.id}`}
+                                class="input inline-input time-input"
+                                type="time"
+                                bind:value={editStartTime}
+                              />
+                            </div>
+                            <div class="inline-field">
+                              <label class="sr-only" for={`edit-end-date-${session.id}`}>
+                                End date (optional)
+                              </label>
+                              <input
+                                id={`edit-end-date-${session.id}`}
+                                class="input inline-input date-input"
+                                type="date"
+                                bind:value={editEndDate}
+                                disabled={!session.end_date}
+                              />
+                              <label class="sr-only" for={`edit-end-time-${session.id}`}>
+                                End time (optional)
+                              </label>
+                              <input
+                                id={`edit-end-time-${session.id}`}
+                                class="input inline-input time-input"
+                                type="time"
+                                bind:value={editEndTime}
+                                disabled={!session.end_date}
+                              />
+                            </div>
+                            <div class="inline-actions">
+                              <button
+                                type="submit"
+                                class="btn btn-primary btn-xs"
+                                disabled={cellSaving}
+                              >
+                                {cellSaving ? 'Saving…' : 'Save'}
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-secondary btn-xs"
+                                disabled={cellSaving}
+                                onclick={() => cancelEditingCell()}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                            {#if cellError?.sessionId === session.id && cellError.field === 'start'}
+                              <p class="cell-error" role="alert">{cellError.message}</p>
+                            {/if}
+                          </form>
+                        {:else}
+                          <button
+                            type="button"
+                            class="cell-edit-trigger start-trigger"
+                            data-edit-trigger="start"
+                            aria-label={`Edit time for ${session.issue_key || 'session'}`}
+                            onclick={() => startEditingCell(session, 'start')}
+                            ondblclick={() => startEditingCell(session, 'start')}
+                          >
+                            <span class="cell-stack">
+                              <span class="start-date">{formatDateOnly(session.start_date)}</span>
+                              <span class="start-time">{formatTime(session.start_date)}</span>
+                              <span
+                                class={{ 'end-time': true, running: session.in_progress && !session.end_date }}
+                              >
+                                {endTimeLabel(session)}
+                              </span>
+                            </span>
+                            {@render pencilIcon()}
+                          </button>
+                        {/if}
+                      </td>
+                      <td class="col-issue">
+                        {#if editingCell?.sessionId === session.id && editingCell.field === 'issue'}
+                          <form
+                            bind:this={inlineEditorEl}
+                            class="inline-editor issue-editor"
+                            onsubmit={(event) => {
+                              event.preventDefault();
+                              void saveIssueCell(session);
+                            }}
+                          >
+                            <div class="inline-field">
+                              <label class="sr-only" for={`edit-issue-${session.id}`}>
+                                Issue key
+                              </label>
+                              <IssueInput
+                                id={`edit-issue-${session.id}`}
+                                bind:value={editingValue}
+                                inputClass="input inline-input"
+                                placeholder="PROJ-123"
+                                disabled={cellSaving}
+                              />
+                            </div>
+                            <div class="inline-actions">
+                              <button
+                                type="submit"
+                                class="btn btn-primary btn-xs"
+                                disabled={cellSaving}
+                              >
+                                {cellSaving ? 'Saving…' : 'Save'}
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-secondary btn-xs"
+                                disabled={cellSaving}
+                                onclick={() => cancelEditingCell()}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                            {#if cellError?.sessionId === session.id && cellError.field === 'issue'}
+                              <p class="cell-error" role="alert">{cellError.message}</p>
+                            {/if}
+                          </form>
+                        {:else}
+                          <div class="tags">
+                            {#if session.issue_key}
+                              <button
+                                type="button"
+                                class="tag issue-tag"
+                                data-edit-trigger="issue"
+                                style={tagStyle(session.issue_key)}
+                                aria-label={`Edit issue ${session.issue_key}`}
+                                onclick={() => startEditingCell(session, 'issue')}
+                                ondblclick={() => startEditingCell(session, 'issue')}
+                              >
+                                <span class="tag-text">{session.issue_key}</span>
+                                {@render pencilIcon()}
+                              </button>
+                            {:else}
+                              <button
+                                type="button"
+                                class="tag no-issue-tag"
+                                data-edit-trigger="issue"
+                                aria-label="Assign issue"
+                                onclick={() => startEditingCell(session, 'issue')}
+                                ondblclick={() => startEditingCell(session, 'issue')}
+                              >
+                                + Assign issue
+                              </button>
+                            {/if}
+                            {#each session.time_codes as tc (tc.id)}
+                              <span class="tag tag-secondary">{tc.name}</span>
+                            {/each}
+                          </div>
+                        {/if}
+                      </td>
+                      <td class="col-comment">
+                        {#if editingCell?.sessionId === session.id && editingCell.field === 'comment'}
+                          <form
+                            bind:this={inlineEditorEl}
+                            class="inline-editor comment-editor"
+                            onsubmit={(event) => {
+                              event.preventDefault();
+                              void saveCommentCell(session);
+                            }}
+                          >
+                            <div class="inline-field">
+                              <label class="sr-only" for={`edit-comment-${session.id}`}>
+                                Comment
+                              </label>
+                              <input
+                                id={`edit-comment-${session.id}`}
+                                class="input inline-input"
+                                type="text"
+                                bind:value={editingValue}
+                                placeholder="What did you work on?"
+                              />
+                            </div>
+                            <div class="inline-actions">
+                              <button
+                                type="submit"
+                                class="btn btn-primary btn-xs"
+                                disabled={cellSaving}
+                              >
+                                {cellSaving ? 'Saving…' : 'Save'}
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-secondary btn-xs"
+                                disabled={cellSaving}
+                                onclick={() => cancelEditingCell()}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                            {#if cellError?.sessionId === session.id && cellError.field === 'comment'}
+                              <p class="cell-error" role="alert">{cellError.message}</p>
+                            {/if}
+                          </form>
+                        {:else}
+                          <button
+                            type="button"
+                            class="cell-edit-trigger comment-trigger"
+                            data-edit-trigger="comment"
+                            aria-label={`Edit comment${session.comment ? `: ${session.comment}` : ''}`}
+                            onclick={() => startEditingCell(session, 'comment')}
+                            ondblclick={() => startEditingCell(session, 'comment')}
+                          >
+                            <span class={{ 'cell-text': true, placeholder: !session.comment }}>
+                              {session.comment || 'Add comment'}
+                            </span>
+                            {@render pencilIcon()}
+                          </button>
+                        {/if}
+                      </td>
+                      <td class="col-duration">
+                        {formatDurationSeconds(sessionDurationSeconds(session))}
+                      </td>
+                      <td class="col-status">
+                        <SyncStatusPill {session} />
+                      </td>
+                        </tr>
+                      {/each}
+                    {/if}
+                  {/each}
+                {/if}
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
     {/if}
   </div>
 
   <div class="footer">
     <span class="entry-count">
-      {#if refreshing || syncing}
-        <span class="spinner"></span>
+      {#if refreshing}
+        <span class="spinner" aria-hidden="true"></span>
       {/if}
-      {#if syncing}
-        Syncing...
+      {#if hasActiveFilter}
+        {filteredSessions.length} of {sessions.length} entries
       {:else}
         {sessions.length} entries
-      {/if}
-    </span>
-
-    <!-- Sync status in the middle -->
-    <span class="sync-status-footer">
-      {#if syncResult}
-        {#if syncResult.success}
-          <span class="sync-success">✓ {syncResult.message}</span>
-        {:else}
-          <span class="sync-error">✕ {syncResult.error || syncResult.message}</span>
-        {/if}
       {/if}
     </span>
 
     <span>{selectedIds.size} items selected</span>
   </div>
 
-  <!-- Add/Edit Modal -->
-  {#if showEditModal}
-    <div
-      class="modal-overlay"
-      role="presentation"
-      onclick={closeEditModal}
-      onkeydown={(e) => e.key === 'Escape' && closeEditModal()}
-    >
-      <div
-        class="modal"
-        role="dialog"
-        aria-modal="true"
-        tabindex="-1"
-        onclick={stopPropagation(bubble('click'))}
-        onkeydown={stopPropagation(bubble('keydown'))}
-      >
-        <div class="modal-header">
-          <h2>{editingSession ? 'Edit Session' : 'Add Session'}</h2>
-          <button class="close-btn" onclick={closeEditModal}>✕</button>
-        </div>
+  <ConfirmDialog
+    show={bulkAction !== null}
+    title={deleteDialogTitle}
+    message={deleteDialogMessage}
+    confirmLabel={deleteDialogConfirmLabel}
+    destructive={bulkAction === 'jira'}
+    busy={deleting}
+    error={bulkError ?? undefined}
+    onConfirm={() => void confirmBulkDelete()}
+    onCancel={cancelBulkAction}
+  />
 
-        <div class="modal-body">
-          {#if editError}
-            <div class="edit-error" role="alert">{editError}</div>
-          {/if}
-          <div class="form-group">
-            <label for="edit-start-date">Start Date & Time</label>
-            <div class="datetime-input">
-              <input id="edit-start-date" type="date" bind:value={editForm.startDate} />
-              <input id="edit-start-time" type="time" bind:value={editForm.startTime} />
-            </div>
-          </div>
+  <SessionEditor
+    show={showEditor}
+    session={editingSession}
+    onSaved={(saved) => void handleSessionSaved(saved)}
+    onCancel={closeEditor}
+  />
 
-          <div class="form-group">
-            <label for="edit-end-date">End Date & Time (optional)</label>
-            <div class="datetime-input">
-              <input id="edit-end-date" type="date" bind:value={editForm.endDate} />
-              <input id="edit-end-time" type="time" bind:value={editForm.endTime} />
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label for="edit-issue-key">Issue Key</label>
-            <div class="issue-key-row">
-              <input id="edit-issue-key" type="text" bind:value={editForm.issueKey} placeholder="e.g., PROJ-123" />
-              <button type="button" class="browse-btn" onclick={() => showModalIssueSelector = true}>Browse</button>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label for="edit-comment">Comment</label>
-            <textarea id="edit-comment" bind:value={editForm.comment} placeholder="What did you work on?" rows="3"></textarea>
-          </div>
-        </div>
-
-        <div class="modal-footer">
-          <button class="btn variant-ghost-surface" onclick={closeEditModal}>Cancel</button>
-          <button class="btn variant-filled-primary" onclick={saveSession}>Save</button>
-        </div>
-      </div>
-    </div>
-  {/if}
-
-  <!-- Delete Confirmation Modal -->
-  {#if showDeleteConfirmation}
-    <div
-      class="modal-overlay"
-      role="presentation"
-      onclick={cancelDelete}
-      onkeydown={(e) => e.key === 'Escape' && cancelDelete()}
-    >
-      <div
-        class="modal confirmation-modal"
-        role="dialog"
-        aria-modal="true"
-        tabindex="-1"
-        onclick={stopPropagation(bubble('click'))}
-        onkeydown={stopPropagation(bubble('keydown'))}
-      >
-        <div class="modal-header">
-          <h2>Confirm Delete</h2>
-          <button class="close-btn" onclick={cancelDelete}>✕</button>
-        </div>
-
-        <div class="modal-body">
-          {#if deleteError}
-            <div class="delete-error" role="alert">{deleteError}</div>
-          {/if}
-          {#if deleteStep === 'choice'}
-            <p class="confirmation-text">
-              Delete {sessionsToDelete.length} selected session(s)?
-            </p>
-            <p class="confirmation-warning">
-              "Remove from this app" hides them locally and leaves Jira unchanged.
-              "Delete from Jira" permanently deletes linked worklogs from Jira.
-            </p>
-          {:else}
-            <p class="confirmation-text">
-              This permanently deletes these worklogs from Jira. This cannot be undone.
-            </p>
-            <ul class="delete-target-list">
-              {#each getMirrorsToDelete(sessions) as mirror (mirror.id)}
-                <li>
-                  <strong>{mirror.issue_key || '(no issue key)'}</strong>
-                  — worklog ID <code>{mirror.tracker_worklog_id}</code>
-                </li>
-              {/each}
-            </ul>
-            {#if getDraftsToDelete(sessions).length > 0}
-              <p class="confirmation-warning">
-                {getDraftsToDelete(sessions).length} draft session(s) have no Jira worklog and will only be removed from this app.
-              </p>
-            {/if}
-          {/if}
-        </div>
-
-        <div class="modal-footer">
-          {#if deleteStep === 'choice'}
-            <button class="btn variant-ghost-surface" onclick={cancelDelete} disabled={deleting}>Cancel</button>
-            <button class="btn variant-filled-primary" onclick={confirmLocalDelete} disabled={deleting}>
-              {deleting ? 'Removing…' : 'Remove from this app'}
-            </button>
-            <button
-              class="btn variant-filled-error"
-              onclick={() => { deleteError = null; deleteStep = 'confirm-jira'; }}
-              disabled={deleting || getMirrorsToDelete(sessions).length === 0}
-              title={getMirrorsToDelete(sessions).length === 0 ? 'No linked Jira worklogs selected' : 'Permanently delete linked worklogs from Jira'}
-            >
-              Delete from Jira…
-            </button>
-          {:else}
-            <button class="btn variant-ghost-surface" onclick={() => { deleteError = null; deleteStep = 'choice'; }} disabled={deleting}>Back</button>
-            <button class="btn variant-filled-error" onclick={confirmJiraDelete} disabled={deleting}>
-              {deleting ? 'Deleting…' : 'Delete from Jira'}
-            </button>
-          {/if}
-        </div>
-      </div>
-    </div>
-  {/if}
+  <HiddenSessionsDrawer
+    show={$hiddenSessionsDrawerOpen}
+    onClose={closeHiddenDrawer}
+    onChanged={() => void handleHiddenChanged()}
+  />
 </div>
-
-<!-- Sync Panel -->
-{#if showSyncPanel}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div class="sync-panel-overlay" onclick={closeSyncPanel} role="presentation">
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <div class="sync-panel" onclick={stopPropagation(bubble('click'))} onkeydown={stopPropagation(bubble('keydown'))} role="dialog" aria-modal="true" tabindex="-1">
-      <div class="sync-panel-header">
-        <h2>Sync with Jira</h2>
-        <button class="close-btn" onclick={closeSyncPanel} disabled={syncing}>✕</button>
-      </div>
-
-      <div class="sync-panel-body">
-        <div class="sync-actions">
-          <button
-            class="btn variant-filled-primary"
-            disabled={syncing}
-            onclick={toggleSyncOptions}
-          >
-            {syncing ? 'Syncing…' : 'Sync with Jira'}
-          </button>
-        </div>
-        <p class="sync-actions-hint">
-          Choose how far back to download Jira worklogs, and optionally upload local drafts.
-        </p>
-
-        {#if showSyncOptions}
-          <div class="sync-options" role="group" aria-label="Sync options">
-            <div class="sync-range-header">
-              <span class="sync-range-title">Download worklogs from the last</span>
-              <span class="sync-range-value">{SYNC_RANGES[syncRangeIndex].label}</span>
-            </div>
-            <input
-              class="sync-slider"
-              type="range"
-              min="0"
-              max={SYNC_RANGES.length - 1}
-              step="1"
-              bind:value={syncRangeIndex}
-              disabled={syncing}
-              aria-label="How far back to download Jira worklogs"
-            />
-            <div class="sync-slider-ticks">
-              {#each SYNC_RANGES as range, index}
-                <button
-                  type="button"
-                  class={{ 'sync-tick': true, active: index === syncRangeIndex }}
-                  disabled={syncing}
-                  onclick={() => (syncRangeIndex = index)}
-                >
-                  {range.short}
-                </button>
-              {/each}
-            </div>
-            <p class="sync-range-description">
-              {#if SYNC_RANGES[syncRangeIndex].days === null}
-                Downloads your complete Jira worklog history. Read-only — never changes Jira.
-              {:else}
-                Downloads Jira worklogs started in the last {SYNC_RANGES[syncRangeIndex].label}. Read-only — never changes Jira.
-              {/if}
-            </p>
-            <label class="sync-upload-option">
-              <input type="checkbox" bind:checked={alsoUploadDrafts} disabled={syncing} />
-              <span>Also upload local drafts to Jira</span>
-            </label>
-            <div class="sync-options-actions">
-              <button
-                type="button"
-                class="btn variant-ghost-surface"
-                disabled={syncing}
-                onclick={() => (showSyncOptions = false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                class="btn variant-filled-primary"
-                disabled={syncing}
-                onclick={runSyncFromOptions}
-              >
-                {syncing ? 'Syncing…' : 'Sync'}
-              </button>
-            </div>
-          </div>
-        {/if}
-
-        {#if refreshError}
-          <div class="sync-panel-error" role="alert">{refreshError}</div>
-        {/if}
-        {#if refreshResult}
-          <div class="sync-result">
-            <div class="sync-result-title">Downloaded from Jira</div>
-            <div class="sync-summary">
-              <div class="summary-item">{refreshResult.added} added from Jira</div>
-              <div class="summary-item">{refreshResult.updated} updated from Jira</div>
-              <div class="summary-item">{refreshResult.hidden_remote_removed} hidden (no longer in Jira)</div>
-            </div>
-          </div>
-          {#if refreshResult.missing_issues && refreshResult.missing_issues.length > 0}
-            <div class="sync-section sync-section-warning">
-              <div class="sync-section-title">
-                {refreshResult.missing_issues.length} local issue(s) not found in this Jira
-              </div>
-              <div class="sync-section-desc">
-                These issue keys don't exist in the connected Jira project. Their local history is kept unchanged.
-              </div>
-              <div class="sync-skip-item">{refreshResult.missing_issues.join(', ')}</div>
-            </div>
-          {/if}
-          {#if refreshResult.fetch_errors.length > 0}
-            <div class="sync-fetch-errors" role="alert">
-              <div class="sync-fetch-errors-title">Jira fetch errors ({refreshResult.fetch_errors.length})</div>
-              {#each refreshResult.fetch_errors as err}
-                <div class="sync-fetch-error-item">{err}</div>
-              {/each}
-            </div>
-          {/if}
-        {/if}
-
-        {#if pushError}
-          <div class="sync-panel-error" role="alert">{pushError}</div>
-        {/if}
-        {#if pushResult}
-          <div class="sync-result">
-            <div class="sync-result-title">Uploaded to Jira</div>
-            <div class="sync-summary">
-              <div class="summary-item">{pushResult.uploaded} draft(s) uploaded to Jira</div>
-            </div>
-            {#if pushResult.skipped.length > 0}
-              <div class="sync-section sync-section-warning">
-                <div class="sync-section-title">{pushResult.skipped.length} draft(s) skipped</div>
-                {#each pushResult.skipped as skip (skip.local_id + skip.reason)}
-                  <div class="sync-skip-item">{describeSkip(skip, sessions)}</div>
-                {/each}
-              </div>
-            {/if}
-          </div>
-          {#if pushResult.upload_errors.length > 0}
-            <div class="sync-fetch-errors" role="alert">
-              <div class="sync-fetch-errors-title">Upload errors ({pushResult.upload_errors.length})</div>
-              {#each pushResult.upload_errors as err}
-                <div class="sync-fetch-error-item">{err}</div>
-              {/each}
-            </div>
-          {/if}
-          {#if pushResult.fetch_errors.length > 0}
-            <div class="sync-fetch-errors" role="alert">
-              <div class="sync-fetch-errors-title">Jira fetch errors ({pushResult.fetch_errors.length})</div>
-              {#each pushResult.fetch_errors as err}
-                <div class="sync-fetch-error-item">{err}</div>
-              {/each}
-            </div>
-          {/if}
-        {/if}
-
-        {#if getPotentialMatches(refreshResult, pushResult).length > 0}
-          <div class="sync-section sync-section-warning">
-            <div class="sync-section-title">
-              {getPotentialMatches(refreshResult, pushResult).length} potential duplicate(s)
-            </div>
-            <div class="sync-section-desc">
-              These local entries look like they already exist in Jira. Link them to avoid uploading as duplicates.
-            </div>
-            {#each getPotentialMatches(refreshResult, pushResult) as match (match.local_id)}
-              <div class="sync-item">
-                <div class="sync-item-info">
-                  <span class="sync-issue-tag">{match.issue_key}</span>
-                  <span class="sync-item-date">{formatSyncDateTime(match.started_at)}</span>
-                  <span class="sync-item-duration">{formatSyncDuration(match.duration_secs)}</span>
-                  {#if match.comment}<span class="sync-item-comment">{match.comment}</span>{/if}
-                  {#if match.start_diff_minutes > 0}
-                    <span class="sync-diff-note">(start differs by {match.start_diff_minutes}m)</span>
-                  {/if}
-                </div>
-                <button
-                  class="sync-link-btn"
-                  disabled={linkingId !== null}
-                  onclick={() => requestLink(match)}
-                >
-                  {linkingId === match.local_id ? 'Linking…' : 'Link'}
-                </button>
-              </div>
-            {/each}
-          </div>
-        {/if}
-
-        {#if linkError && !confirmLink}
-          <div class="sync-panel-error" role="alert">{linkError}</div>
-        {/if}
-
-        {#if !refreshResult && !pushResult && !refreshError && !pushError && !showSyncOptions}
-          <div class="sync-empty">Press “Sync with Jira” to choose how far back to download.</div>
-        {/if}
-      </div>
-
-      <div class="sync-panel-footer">
-        <button class="btn variant-ghost-surface" onclick={closeSyncPanel} disabled={syncing}>Close</button>
-      </div>
-    </div>
-  </div>
-{/if}
-
-<!-- Issue Selector: re-assign issue on existing session row -->
-<IssueSelector
-  show={showIssueSelector}
-  onSelect={handleIssueSelect}
-  onCancel={handleIssueCancel}
-/>
-
-<!-- Issue Selector: pick issue from add/edit modal -->
-<IssueSelector
-  show={showModalIssueSelector}
-  onSelect={handleModalIssueSelect}
-  onCancel={handleModalIssueCancel}
-/>
-
-<!-- Potential Match Link Confirmation -->
-<PotentialMatchLinkDialog
-  match={confirmLink?.match ?? null}
-  diffs={confirmLink?.diffs ?? []}
-  linking={linkingId !== null}
-  error={linkError}
-  onConfirm={confirmLinkMatch}
-  onCancel={cancelLinkMatch}
-/>
 
 <style>
   .sessions-view {
     display: flex;
     flex-direction: column;
-    height: 100vh;
-    background: var(--bg-primary);
-  }
-
-  .sync-error-banner {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 16px;
-    background: #fff1f0;
-    border-bottom: 1px solid #ffccc7;
-    color: #cf1322;
-    font-size: 13px;
-  }
-
-  .sync-error-banner span {
     flex: 1;
-  }
-
-  .sync-warning-banner {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 16px;
-    background: #fffbe6;
-    border-bottom: 1px solid #ffe58f;
-    color: #ad6800;
-    font-size: 13px;
-    white-space: pre-wrap;
-  }
-
-  .sync-warning-banner span {
-    flex: 1;
-  }
-
-  .sync-warning-banner .banner-dismiss {
-    color: #ad6800;
-  }
-
-  .sync-error-banner a {
-    color: #cf1322;
-    font-weight: 600;
-    text-decoration: underline;
-    white-space: nowrap;
-  }
-
-  .banner-dismiss {
-    background: none;
-    border: none;
-    cursor: pointer;
-    color: #cf1322;
-    opacity: 0.7;
-    padding: 0 2px;
-    font-size: 14px;
-    line-height: 1;
-  }
-
-  .banner-dismiss:hover {
-    opacity: 1;
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .sync-error-banner {
-      background: #2a1215;
-      border-color: #58181c;
-      color: #ff7875;
-    }
-
-    .sync-warning-banner {
-      background: #2b2111;
-      border-color: #614700;
-      color: #ffd666;
-    }
-
-    .sync-warning-banner .banner-dismiss {
-      color: #ffd666;
-    }
-
-    .sync-error-banner a {
-      color: #ff7875;
-    }
-
-    .banner-dismiss {
-      color: #ff7875;
-    }
-  }
-
-  .toolbar-container {
-    display: flex;
-    align-items: center;
-    height: 52px; /* macOS titlebar height */
-    padding-left: 68px; /* Space for traffic lights */
-    padding-right: 16px;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.1);
-  }
-
-  .button-group {
-    display: flex;
-    gap: 2px; /* Tight spacing like macOS */
-    align-items: center;
-  }
-
-  .drag-spacer {
-    flex: 1; /* Takes up all remaining space */
     height: 100%;
-    min-width: 20px; /* Ensure there's always some draggable area */
-  }
-
-  /* Override Skeleton button styles for native macOS icon buttons */
-  .toolbar-container :global(button.icon-button) {
-    width: 32px !important;
-    height: 32px !important;
-    padding: 0 !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    border-radius: 50% !important;
-    border: none !important;
-    transition: all 0.1s ease !important;
-    min-width: unset !important;
-  }
-
-  .toolbar-container :global(button.icon-button svg) {
-    width: 18px !important;
-    height: 18px !important;
-  }
-
-  @media (prefers-color-scheme: light) {
-    .toolbar-container {
-      background-color: #ececec;
-    }
-
-    .toolbar-container :global(button.icon-button) {
-      background: rgba(0, 0, 0, 0.04) !important;
-      color: #000000 !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.15), inset 0 0 1px rgba(0, 0, 0, 0.1) !important;
-    }
-
-    .toolbar-container :global(button.icon-button:hover:not(:disabled)) {
-      background: rgba(0, 0, 0, 0.08) !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.2), inset 0 0 1px rgba(0, 0, 0, 0.15) !important;
-    }
-
-    .toolbar-container :global(button.icon-button:active:not(:disabled)) {
-      background: rgba(0, 0, 0, 0.12) !important;
-      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.25), inset 0 0 1px rgba(0, 0, 0, 0.2) !important;
-    }
-
-    .toolbar-container :global(button.icon-button:disabled) {
-      opacity: 0.4 !important;
-    }
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .toolbar-container {
-      background-color: #323232;
-      border-bottom-color: rgba(255, 255, 255, 0.1);
-    }
-
-    .toolbar-container :global(button.icon-button) {
-      background: rgba(0, 0, 0, 0.25) !important;
-      color: #ffffff !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.4), inset 0 0 1px rgba(0, 0, 0, 0.3) !important;
-    }
-
-    .toolbar-container :global(button.icon-button:hover:not(:disabled)) {
-      background: rgba(0, 0, 0, 0.3) !important;
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5), inset 0 0 1px rgba(0, 0, 0, 0.4) !important;
-    }
-
-    .toolbar-container :global(button.icon-button:active:not(:disabled)) {
-      background: rgba(0, 0, 0, 0.4) !important;
-      box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.6), inset 0 0 1px rgba(0, 0, 0, 0.5) !important;
-    }
-
-    .toolbar-container :global(button.icon-button:disabled) {
-      opacity: 0.4 !important;
-    }
+    min-height: 0;
+    min-width: 0;
+    background: var(--bg-primary);
   }
 
   .content {
     flex: 1;
-    overflow: auto;
+    overflow-y: scroll;
+    overflow-x: auto;
     min-height: 0;
+    min-width: 0;
+    scrollbar-gutter: stable;
+  }
+
+  .bulk-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2) var(--space-3);
+    padding: var(--space-2) var(--space-4);
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--accent);
+    color: var(--text);
+    font-size: var(--text-sm);
+  }
+
+  .bulk-count {
+    font-weight: 600;
+  }
+
+  .bulk-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .bulk-actions .btn {
+    min-height: 32px;
+    padding: var(--space-1) var(--space-3);
+    font-size: var(--text-xs);
+  }
+
+  .bulk-hint {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
 
   .table-container {
     width: 100%;
-    height: 100%;
+    min-height: 100%;
   }
 
-  .loading, .error, .empty {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    height: 100%;
-    padding: 48px 24px;
-    color: var(--text-secondary);
-  }
-
-  .error {
-    color: #ff3b30;
-  }
-
-  table {
+  .sessions-table {
     width: 100%;
     border-collapse: collapse;
-    background: var(--bg-primary);
-    table-layout: fixed; /* Prevent resizing when editing */
+    background: var(--surface);
+    table-layout: fixed;
   }
 
-  /* Fixed column widths to prevent jumping */
-  th:nth-child(1), td:nth-child(1) { width: 40px; } /* Checkbox */
-  th:nth-child(2), td:nth-child(2) { width: 200px; } /* Start Date */
-  th:nth-child(3), td:nth-child(3) { width: 180px; } /* Time Codes */
-  th:nth-child(4), td:nth-child(4) { width: auto; } /* Comment - flexible */
-  th:nth-child(5), td:nth-child(5) { width: 200px; } /* End Date */
-  th:nth-child(6), td:nth-child(6) { width: 100px; } /* Duration */
-
-  .editable-cell {
-    cursor: pointer;
-    position: relative;
-    min-width: 120px; /* Prevent collapsing */
-  }
-
-  .editable-cell:hover {
-    background: rgba(0, 122, 255, 0.05);
-  }
-
-  .datetime-edit {
-    display: flex;
-    gap: 4px;
-    width: 100%;
-  }
-
-  .inline-edit-input {
-    padding: 4px 8px;
-    margin: 0;
-    margin-left: -8px; /* Align with text position */
-    border: none;
-    border-radius: 4px;
-    font-size: 13px;
-    font-family: inherit;
-    background: rgba(0, 122, 255, 0.08);
-    color: var(--text-primary);
-    line-height: 1.4;
-    box-sizing: border-box;
-  }
-
-  .date-input {
-    flex: 1;
-    min-width: 120px;
-  }
-
-  .time-input {
-    width: 60px;
-    flex-shrink: 0;
-    font-family: 'SF Mono', Monaco, 'Courier New', monospace;
-    text-align: left;
-  }
-
-  .inline-edit-input:focus {
-    outline: none;
-    background: rgba(0, 122, 255, 0.12);
-    box-shadow: inset 0 0 0 2px #007aff;
-  }
-
-  /* Style time/date picker indicators */
-  .inline-edit-input::-webkit-calendar-picker-indicator {
-    opacity: 0.6;
-    cursor: pointer;
-  }
-
-  .inline-edit-input::-webkit-calendar-picker-indicator:hover {
-    opacity: 1;
-  }
-
-  td {
-    padding: 8px 12px;
-    vertical-align: middle;
-  }
-
-  .footer {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 12px 16px;
-    background: var(--bg-secondary);
-    border-top: 1px solid var(--border-color);
-    font-size: 13px;
-    color: var(--text-secondary);
-  }
-
-  thead {
+  .sessions-table thead {
     position: sticky;
     top: 0;
-    background: var(--bg-secondary);
-    z-index: 1;
+    z-index: 2;
+    background: var(--surface-muted);
   }
 
-  th {
+  .sessions-table th {
+    padding: var(--space-2) var(--space-3);
     text-align: left;
-    padding: 8px 16px;
-    font-weight: 600;
     font-size: 11px;
+    font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    color: var(--text-secondary);
-    border-bottom: 1px solid var(--border-color);
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border);
   }
 
-  .week-header {
-    background: var(--bg-secondary);
+  .sessions-table .column-header-row th {
+    padding-top: var(--space-1);
+    padding-bottom: var(--space-1);
+    background: var(--surface);
+    font-size: 10px;
+  }
+
+  .sessions-table td {
+    padding: var(--space-2) var(--space-3);
+    vertical-align: middle;
+    font-size: var(--text-sm);
+    color: var(--text);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sessions-table .col-select { width: 60px; }
+  .sessions-table th.col-select,
+  .sessions-table td.col-select {
+    padding-left: 32px;
+  }
+  .sessions-table tbody tr[data-session-id] td.col-select {
+    position: relative;
+  }
+  .sessions-table tbody tr[data-session-id] td.col-select::before {
+    content: '';
+    position: absolute;
+    left: 20px;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--border);
+  }
+  .sessions-table .col-start { width: 170px; }
+  .sessions-table .col-issue { width: 190px; }
+  .sessions-table .col-comment { width: auto; }
+  .sessions-table .col-duration { width: 96px; white-space: nowrap; }
+  .sessions-table .col-status { width: 140px; }
+
+  .sessions-table tbody tr:not(.month-header):not(.week-header):not(.column-header-row):hover {
+    background: var(--surface-muted);
+  }
+
+  .sessions-table tr.selected {
+    background: var(--accent-soft);
+  }
+
+  .sessions-table input[type="checkbox"] {
     cursor: pointer;
-    user-select: none;
-    transition: background 0.1s;
+    accent-color: var(--accent);
   }
 
-  .week-header:hover {
-    background: rgba(0, 122, 255, 0.05);
-  }
-
+  .month-header td,
   .week-header td {
-    padding: 12px 16px !important;
-    font-weight: 600;
-    border-bottom: 1px solid var(--border-color);
+    padding: 0 !important;
+  }
+
+  .month-header-button {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    padding: var(--space-3);
+    border: none;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 150ms ease;
+  }
+
+  .month-header-button:active {
+    transform: none;
+  }
+
+  .month-header-button:hover {
+    background: var(--surface-hover);
+  }
+
+  .month-header-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .month-toggle {
+    display: inline-block;
+    width: 14px;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .month-label {
+    font-size: var(--text-base);
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .month-stats {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .week-header-button {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    padding: var(--space-3) var(--space-3) var(--space-3) var(--space-6);
+    border: none;
+    background: var(--surface-muted);
+    color: var(--text);
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 150ms ease;
+  }
+
+  .week-header-button:active {
+    transform: none;
+  }
+
+  .week-header-button:hover {
+    background: var(--surface-hover);
+  }
+
+  .week-header-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 
   .week-toggle {
     display: inline-block;
-    width: 20px;
+    width: 14px;
     font-size: 10px;
-    color: var(--text-secondary);
+    color: var(--text-muted);
   }
 
   .week-label {
-    font-size: 14px;
-    color: var(--text-primary);
-    margin-right: 12px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text);
   }
 
   .week-stats {
-    font-size: 12px;
-    color: var(--text-secondary);
+    font-size: var(--text-xs);
     font-weight: 400;
+    color: var(--text-muted);
   }
 
-  td {
-    padding: 10px 16px;
-    font-size: 13px;
-    border-bottom: 1px solid var(--border-color);
-  }
-
-  tbody tr:hover {
-    background: var(--bg-secondary);
-  }
-
-  tr.selected {
-    background: rgba(0, 122, 255, 0.08);
-  }
-
-  input[type="checkbox"] {
+  .cell-edit-trigger {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-2);
+    width: 100%;
+    min-height: 32px;
+    padding: var(--space-1);
+    margin: calc(var(--space-1) * -1);
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    text-align: left;
     cursor: pointer;
+  }
+
+  .cell-edit-trigger:hover {
+    background: var(--surface-hover);
+    border-color: var(--border);
+  }
+
+  .cell-edit-trigger:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .cell-edit-trigger .pencil,
+  .issue-tag .pencil {
+    flex-shrink: 0;
+    opacity: 0;
+    color: var(--text-muted);
+    transition: opacity 120ms ease;
+  }
+
+  .issue-tag .pencil {
+    position: absolute;
+    right: var(--space-2);
+    pointer-events: none;
+  }
+
+  .cell-edit-trigger:hover .pencil,
+  .cell-edit-trigger:focus-visible .pencil,
+  .issue-tag:hover .pencil,
+  .issue-tag:focus-visible .pencil {
+    opacity: 1;
+  }
+
+  .cell-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .start-date {
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .start-time {
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .end-time {
+    color: var(--text-faint);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .end-time.running {
+    color: var(--success);
+  }
+
+  .cell-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cell-text.placeholder {
+    color: var(--text-faint);
+  }
+
+  .inline-editor {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .inline-field {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1);
+    align-items: center;
+  }
+
+  .inline-input {
+    min-height: 32px;
+    padding: var(--space-1) var(--space-2);
+    font-size: var(--text-xs);
+    flex: 1 1 110px;
+    min-width: 0;
+  }
+
+  .date-input,
+  .time-input {
+    flex: 0 1 120px;
+  }
+
+  .time-input {
+    flex-basis: 84px;
+  }
+
+  .inline-actions {
+    display: flex;
+    gap: var(--space-1);
+  }
+
+  .btn-xs {
+    min-height: 32px;
+    padding: 2px var(--space-2);
+    font-size: var(--text-xs);
+  }
+
+  .cell-error {
+    margin: 0;
+    color: var(--danger);
+    font-size: var(--text-xs);
+    overflow-wrap: anywhere;
   }
 
   .tags {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: var(--space-1);
     align-items: center;
   }
 
   .tag {
     display: inline-flex;
     align-items: center;
-    padding: 4px 12px;
-    border-radius: 12px;
-    font-size: 12px;
-    font-weight: 500;
+    justify-content: center;
+    gap: var(--space-1);
+    max-width: 160px;
+    min-height: 22px;
+    padding: 0 var(--space-2);
     border: none;
-    transition: all 0.1s ease;
-    max-width: 140px;
+    border-radius: 999px;
+    background: var(--surface-muted);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border);
+    font-family: inherit;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    line-height: 1;
+  }
+
+  .tag-text {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    line-height: 1.4;
   }
 
-  /* Issue tag (sunken, elliptical) */
+  .tag-secondary {
+    background: transparent;
+    color: var(--text-muted);
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+
   .issue-tag {
+    position: relative;
+    min-height: 32px;
     cursor: pointer;
   }
 
-  /* No issue tag (clickable) */
+  .issue-tag:hover {
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  .issue-tag:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
   .no-issue-tag {
+    min-height: 32px;
+    background: transparent;
+    color: var(--text-muted);
+    box-shadow: none;
+    border: 1px dashed var(--border-strong);
     cursor: pointer;
-    font-size: 11px;
-    padding: 4px 10px;
   }
 
-  @media (prefers-color-scheme: light) {
-    .no-issue-tag {
-      background: rgba(0, 0, 0, 0.04);
-      color: #666666;
-      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12), inset 0 0 1px rgba(0, 0, 0, 0.08);
-    }
+  .no-issue-tag:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
 
-    .no-issue-tag:hover {
-      background: rgba(0, 0, 0, 0.08);
+  .no-issue-tag:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .state-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    min-height: 240px;
+    padding: var(--space-6) var(--space-4);
+    text-align: center;
+    color: var(--text-muted);
+  }
+
+  .state-title {
+    margin: 0;
+    font-size: var(--text-lg);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .state-detail {
+    margin: 0;
+    max-width: 420px;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .state-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+
+  .inline-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    margin: var(--space-3) var(--space-4) 0;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-sm);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: var(--text-sm);
+  }
+
+  .skeleton-row td {
+    padding-top: var(--space-3);
+    padding-bottom: var(--space-3);
+  }
+
+  .skeleton {
+    display: inline-block;
+    border-radius: var(--radius-sm);
+    background: var(--surface-hover);
+    animation: skeleton-pulse 1.4s ease-in-out infinite;
+  }
+
+  .skeleton-box {
+    width: 16px;
+    height: 16px;
+  }
+
+  .skeleton-line {
+    display: block;
+    height: 10px;
+    margin: 3px 0;
+  }
+
+  .skeleton-line.wide { width: 80%; }
+  .skeleton-line.short { width: 45%; }
+
+  .skeleton-pill {
+    width: 92px;
+    height: 22px;
+    border-radius: 999px;
+  }
+
+  @keyframes skeleton-pulse {
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 1; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .skeleton {
+      animation: none;
     }
   }
 
-  @media (prefers-color-scheme: dark) {
-    .no-issue-tag {
-      background: rgba(255, 255, 255, 0.08);
-      color: #999999;
-      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3), inset 0 0 1px rgba(0, 0, 0, 0.2);
-    }
-
-    .no-issue-tag:hover {
-      background: rgba(255, 255, 255, 0.12);
-    }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   .footer {
     display: flex;
     justify-content: space-between;
-    padding: 12px 16px;
-    border-top: 1px solid var(--border-color);
-    background: var(--bg-secondary);
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  /* Modal styles */
-  .modal-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
     align-items: center;
-    justify-content: center;
-    z-index: 1000;
-  }
-
-  .modal {
-    background: var(--bg-primary);
-    border-radius: 12px;
-    width: 90%;
-    max-width: 500px;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-  }
-
-  .modal-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 20px 24px;
-    border-bottom: 1px solid var(--border-color);
-  }
-
-  .modal-header h2 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 600;
-  }
-
-  .close-btn {
-    padding: 4px 8px;
-    background: transparent;
-    border: none;
-    cursor: pointer;
-    font-size: 20px;
-    color: var(--text-secondary);
-    transition: color 0.15s;
-  }
-
-  .close-btn:hover {
-    color: var(--text-primary);
-  }
-
-  .modal-body {
-    padding: 24px;
-  }
-
-  .form-group {
-    margin-bottom: 20px;
-  }
-
-  .form-group:last-child {
-    margin-bottom: 0;
-  }
-
-  .form-group label {
-    display: block;
-    margin-bottom: 8px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text-primary);
-  }
-
-  .form-group input[type="text"],
-  .form-group input[type="date"],
-  .form-group input[type="time"],
-  .form-group textarea {
-    width: 100%;
-    padding: 8px 12px;
-    font-size: 14px;
-    border: 1px solid var(--border-color);
-    border-radius: 6px;
-    background: var(--bg-primary);
-    color: var(--text-primary);
-  }
-
-  .form-group textarea {
-    resize: vertical;
-    font-family: inherit;
-  }
-
-  .datetime-input {
-    display: grid;
-    grid-template-columns: 1fr 120px;
-    gap: 8px;
-  }
-
-  .issue-key-row {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-
-  .issue-key-row input {
-    flex: 1;
-  }
-
-  .browse-btn {
-    flex-shrink: 0;
-    padding: 6px 12px;
-    font-size: 12px;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-color);
-    border-radius: 6px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .browse-btn:hover {
-    background: var(--hover-bg);
-  }
-
-  .modal-footer {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 8px;
-    padding: 16px 24px;
-    border-top: 1px solid rgb(var(--color-surface-300));
-  }
-
-  /* Confirmation modal */
-  .confirmation-modal {
-    max-width: 400px;
-  }
-
-  .confirmation-text {
-    margin: 0 0 12px 0;
-    font-size: 15px;
-    color: var(--text-primary);
-  }
-
-  .confirmation-warning {
-    margin: 0;
-    font-size: 13px;
-    color: var(--text-secondary);
-    font-style: italic;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    background: var(--surface-muted);
+    border-top: 1px solid var(--border);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
 
   /* Highlight flash effect for focused row */
@@ -2455,49 +2015,6 @@
   @keyframes flash {
     0%, 100% { background-color: transparent; }
     50% { background-color: rgba(0, 122, 255, 0.2); }
-  }
-
-  /* Sync status */
-  .sync-status-cell {
-    padding: 8px;
-    vertical-align: middle;
-  }
-
-  .sync-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .sync-icon svg {
-    display: block;
-  }
-
-  .sync-icon.synced {
-    color: #666;
-    opacity: 0.8;
-  }
-
-  .sync-icon.unsynced {
-    color: #888;
-    opacity: 0.7;
-    animation: pulse 2s ease-in-out infinite;
-  }
-
-  .sync-icon.in-progress {
-    color: #555;
-    opacity: 0.7;
-  }
-
-  .sync-icon.no-issue {
-    opacity: 0.3;
-    font-size: 14px;
-    color: #999;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 0.7; }
-    50% { opacity: 0.4; }
   }
 
   /* Footer entry count with spinner */
@@ -2522,447 +2039,5 @@
     to { transform: rotate(360deg); }
   }
 
-  /* Sync status in footer */
-  .sync-status-footer {
-    flex: 1;
-    text-align: center;
-    font-size: 12px;
-  }
-
-  .sync-success {
-    color: #34c759;
-  }
-
-  .sync-error {
-    color: #ff3b30;
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .sync-success {
-      color: #30d158;
-    }
-    .sync-error {
-      color: #ff453a;
-    }
-  }
-
-  /* Sync panel */
-  .sync-panel-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-  }
-
-  .sync-panel {
-    background: var(--bg-primary);
-    border-radius: 12px;
-    width: 90%;
-    max-width: 560px;
-    max-height: 80vh;
-    display: flex;
-    flex-direction: column;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-  }
-
-  .sync-panel-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 20px 24px;
-    border-bottom: 1px solid var(--border-color);
-    flex-shrink: 0;
-  }
-
-  .sync-panel-header h2 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 600;
-  }
-
-  .sync-panel-body {
-    flex: 1;
-    overflow-y: auto;
-    padding: 16px 24px;
-  }
-
-  .sync-panel-footer {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    padding: 16px 24px;
-    border-top: 1px solid var(--border-color);
-    flex-shrink: 0;
-  }
-
-  .sync-panel-error {
-    color: #ff3b30;
-    font-size: 13px;
-    padding: 8px 0;
-    word-break: break-word;
-  }
-
-  .sync-actions {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .sync-actions-hint {
-    margin: 8px 0 14px;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .sync-options {
-    margin-bottom: 14px;
-    padding: 14px 16px;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-color);
-    border-radius: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .sync-range-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 12px;
-  }
-
-  .sync-range-title {
-    font-size: 13px;
-    color: var(--text-secondary);
-  }
-
-  .sync-range-value {
-    font-size: 18px;
-    font-weight: 650;
-  }
-
-  .sync-slider {
-    width: 100%;
-    margin: 0;
-    accent-color: #0a84ff;
-    cursor: pointer;
-  }
-
-  .sync-slider-ticks {
-    display: flex;
-    justify-content: space-between;
-    margin-top: -6px;
-  }
-
-  .sync-tick {
-    background: none;
-    border: none;
-    padding: 2px 4px;
-    font-size: 11px;
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .sync-tick.active {
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
-  .sync-range-description {
-    margin: 0;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .sync-upload-option {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 13px;
-    cursor: pointer;
-  }
-
-  .sync-options-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 2px;
-  }
-
-  .sync-result {
-    margin-bottom: 14px;
-  }
-
-  .sync-result-title {
-    font-weight: 600;
-    font-size: 13px;
-    margin-bottom: 4px;
-  }
-
-  .sync-skip-item {
-    font-size: 12px;
-    padding: 3px 0;
-    color: var(--text-primary);
-    word-break: break-word;
-  }
-
-  .sync-empty {
-    font-size: 13px;
-    color: var(--text-secondary);
-    padding: 12px 0;
-  }
-
-  /* Hidden sessions panel */
-  .hidden-panel {
-    background: var(--bg-secondary);
-    border-bottom: 1px solid var(--border-color);
-    padding: 10px 16px;
-    max-height: 220px;
-    overflow-y: auto;
-  }
-
-  .hidden-panel-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 6px;
-  }
-
-  .hidden-panel-title {
-    font-weight: 600;
-    font-size: 13px;
-  }
-
-  .hidden-panel-error {
-    color: #cf1322;
-    font-size: 12px;
-    margin-bottom: 6px;
-    white-space: pre-wrap;
-  }
-
-  .hidden-panel-status {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--text-secondary);
-    padding: 6px 0;
-  }
-
-  .hidden-session-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 0;
-    border-top: 1px solid var(--border-color);
-  }
-
-  .edit-error,
-  .delete-error {
-    padding: 10px 12px;
-    background: #fee2e2;
-    border: 1px solid #f87171;
-    border-radius: 6px;
-    color: #dc2626;
-    font-size: 13px;
-    margin-bottom: 16px;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .delete-target-list {
-    margin: 8px 0 12px;
-    padding-left: 20px;
-    font-size: 13px;
-    color: var(--text-primary);
-  }
-
-  .delete-target-list li {
-    margin-bottom: 4px;
-    word-break: break-word;
-  }
-
-  .delete-target-list code {
-    font-family: 'SF Mono', Monaco, 'Courier New', monospace;
-    font-size: 12px;
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .edit-error,
-    .delete-error {
-      background: #450a0a;
-      border-color: #dc2626;
-    }
-
-    .hidden-panel-error {
-      color: #ff7875;
-    }
-  }
-
-  .sync-fetch-errors {
-    background: rgba(255, 59, 48, 0.08);
-    border: 1px solid rgba(255, 59, 48, 0.3);
-    border-radius: 8px;
-    padding: 10px 14px;
-    margin-bottom: 14px;
-  }
-
-  .sync-fetch-errors-title {
-    font-weight: 600;
-    font-size: 13px;
-    color: #ff3b30;
-    margin-bottom: 6px;
-  }
-
-  .sync-fetch-error-item {
-    font-size: 12px;
-    color: rgba(255, 59, 48, 0.85);
-    padding: 2px 0;
-    word-break: break-word;
-  }
-
-  .sync-section {
-    margin-bottom: 16px;
-    border-radius: 8px;
-    padding: 12px 16px;
-  }
-
-  .sync-section-warning {
-    background: rgba(255, 149, 0, 0.08);
-    border: 1px solid rgba(255, 149, 0, 0.3);
-  }
-
-  .sync-section-title {
-    font-weight: 600;
-    font-size: 14px;
-    margin-bottom: 4px;
-  }
-
-  .sync-section-desc {
-    font-size: 12px;
-    color: var(--text-secondary);
-    margin-bottom: 12px;
-  }
-
-  .sync-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 8px 0;
-    border-top: 1px solid var(--border-color);
-  }
-
-  .sync-item-info {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    align-items: center;
-    font-size: 13px;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .sync-issue-tag {
-    background: rgba(0, 122, 255, 0.12);
-    color: #007aff;
-    padding: 2px 8px;
-    border-radius: 10px;
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-  }
-
-  .sync-item-date {
-    color: var(--text-primary);
-    white-space: nowrap;
-  }
-
-  .sync-item-duration {
-    color: var(--text-secondary);
-    white-space: nowrap;
-  }
-
-  .sync-item-comment {
-    color: var(--text-secondary);
-    font-style: italic;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 200px;
-  }
-
-  .sync-diff-note {
-    color: #ff9500;
-    font-size: 11px;
-    white-space: nowrap;
-  }
-
-  .sync-link-btn {
-    flex-shrink: 0;
-    padding: 4px 12px;
-    font-size: 12px;
-    font-weight: 500;
-    background: #007aff;
-    color: white;
-    border: none;
-    border-radius: 6px;
-    cursor: pointer;
-    transition: background 0.15s;
-  }
-
-  .sync-link-btn:hover:not(:disabled) {
-    background: #0066d6;
-  }
-
-  .sync-link-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  .sync-summary {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px 0;
-  }
-
-  .summary-item {
-    font-size: 13px;
-    color: var(--text-primary);
-    padding: 4px 0;
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .sync-section-warning {
-      background: rgba(255, 149, 0, 0.1);
-      border-color: rgba(255, 149, 0, 0.25);
-    }
-
-    .sync-issue-tag {
-      background: rgba(10, 132, 255, 0.2);
-      color: #0a84ff;
-    }
-
-    .sync-link-btn {
-      background: #0a84ff;
-    }
-
-    .sync-link-btn:hover:not(:disabled) {
-      background: #409cff;
-    }
-
-    .sync-diff-note {
-      color: #ff9f0a;
-    }
-  }
 </style>
 

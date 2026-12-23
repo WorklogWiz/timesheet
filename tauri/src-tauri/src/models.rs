@@ -13,6 +13,9 @@ pub struct WorkSession {
     pub synced_to_tracker: bool, // Whether this has been synced to the issue tracker
     pub tracker_worklog_id: Option<String>, // Issue tracker's worklog ID if synced
     pub time_codes: Vec<TimeCode>,
+    /// Why a hidden session is hidden: `"local"` or `"remote_deleted"`.
+    #[serde(default)]
+    pub hidden_reason: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -28,6 +31,7 @@ impl WorkSession {
             synced_to_tracker: false,
             tracker_worklog_id: None,
             time_codes: Vec::new(),
+            hidden_reason: None,
         }
     }
 

@@ -28,15 +28,14 @@ pub async fn discard_active_timer(services: &Services) -> Result<(), WorklogErro
     }
 }
 
-/// Stop the active timer
+/// Stop the active timer, saving it locally as a draft.
 ///
-/// The `WorklogService` handles both stopping the timer locally and syncing to the issue tracker.
+/// Uploading to the issue tracker is explicit via `timesheet sync`.
 pub async fn stop_timer(
     services: &Services,
     stop_time: DateTime<Local>,
     comment: Option<String>,
 ) -> Result<(), WorklogError> {
-    // Stop the timer (service handles sync automatically)
     let entry = services
         .worklog
         .stop_active_timer(stop_time, comment)
@@ -54,12 +53,11 @@ pub async fn stop_timer(
         minutes
     );
 
-    // Report sync status
+    // Stopping never uploads automatically; report that it is a local draft.
     if let Some(provider_id) = &entry.provider_worklog_id {
-        info!("Worklog synced to Jira (ID: {provider_id})");
+        info!("Worklog already linked to Jira (ID: {provider_id})");
     } else if entry.issue_key.is_some() {
-        eprintln!("Warning: Worklog saved locally but not synced to Jira.");
-        eprintln!("Use 'timesheet sync' to upload drafts later.");
+        info!("Worklog saved locally as a draft; use 'timesheet sync' to upload it later.");
     }
 
     Ok(())

@@ -13,19 +13,45 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{IconMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder, TrayIconEvent};
-#[cfg(target_os = "macos")]
-use tauri::LogicalPosition;
-use tauri::{AppHandle, Emitter, Listener, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Listener, Manager, WindowEvent};
 use timesheet_integration::TimesheetIntegration;
-#[cfg(target_os = "macos")]
-use window_ext::WindowExt;
 
 #[derive(Clone, serde::Serialize)]
 struct TimerUpdatePayload {
     time: String,
     in_progress: bool,
+}
+
+// Last-known sync state, updated by background refresh/upload operations
+#[derive(Default)]
+struct SyncStatusState {
+    last_success_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    syncing: bool,
+}
+
+#[derive(Clone, serde::Serialize, Default)]
+struct SyncStatus {
+    last_success_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    draft_count: usize,
+    hidden_count: usize,
+    syncing: bool,
+}
+
+#[derive(serde::Serialize)]
+struct JiraProjectInfo {
+    key: String,
+    name: String,
+}
+
+#[derive(serde::Serialize)]
+struct AppInfo {
+    version: String,
+    database_path: String,
+    config_path: String,
 }
 
 // Simple timer state for UI updates
@@ -125,10 +151,11 @@ async fn start_timer(
     timer_state: tauri::State<'_, Arc<Mutex<TimerState>>>,
     app: AppHandle,
     issue_key: Option<String>,
+    comment: Option<String>,
 ) -> Result<String, String> {
     // Start timer - issue_key is optional
     timesheet
-        .start_timer(issue_key.as_deref(), None)
+        .start_timer(issue_key.as_deref(), comment)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -163,10 +190,11 @@ async fn stop_timer(
     timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
     timer_state: tauri::State<'_, Arc<Mutex<TimerState>>>,
     app: AppHandle,
+    comment: Option<String>,
 ) -> Result<WorkSession, String> {
     // Stop timer in worklog library
     let session = timesheet
-        .stop_timer(None)
+        .stop_timer(comment)
         .await
         .ok_or_else(|| "No active timer".to_string())?;
 
@@ -183,6 +211,46 @@ async fn stop_timer(
     let _ = app.emit("session-updated", ());
 
     Ok(session)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn update_active_timer(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    app: AppHandle,
+    issue_key: Option<String>,
+    comment: Option<String>,
+) -> Result<WorkSession, String> {
+    let session = timesheet
+        .update_active_timer(issue_key, comment)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let _ = app.emit("session-updated", ());
+
+    Ok(session)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn discard_active_timer(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    timer_state: tauri::State<'_, Arc<Mutex<TimerState>>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    timesheet
+        .discard_active_timer()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    timer_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stop();
+    update_tray_menu(&app, false);
+    let _ = app.emit("session-updated", ());
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -203,6 +271,7 @@ async fn handle_sleep_stop(
                 .stop();
             update_tray_menu(&app, false);
             let _ = app.emit("session-updated", ());
+            let _ = app.emit("sleep-handled", "stop");
             Ok(Some(session))
         }
         None => Ok(None),
@@ -213,8 +282,191 @@ async fn handle_sleep_stop(
 async fn handle_sleep_continue(app: AppHandle) -> Result<(), String> {
     // Continue the timer - user was working
     // No action needed, timer continues running
-    let _ = app.emit("sleep-handled", "continued");
+    let _ = app.emit("sleep-handled", "continue");
     Ok(())
+}
+
+fn clear_sleep_state(sleep_wake_state: &Arc<Mutex<SleepWakeState>>) {
+    sleep_wake_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+fn sleep_start_time(sleep_wake_state: &Arc<Mutex<SleepWakeState>>) -> Option<DateTime<Utc>> {
+    sleep_wake_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sleep_start_time
+}
+
+fn stop_timer_state(timer_state: &Arc<Mutex<TimerState>>) {
+    timer_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stop();
+}
+
+/// Stop the active timer at the moment the computer went to sleep.
+///
+/// Returns whether a timer was stopped. Callers clear the sleep state and
+/// refresh the tray themselves.
+async fn stop_timer_at_sleep(
+    app: &AppHandle,
+    timesheet: &Arc<TimesheetIntegration>,
+    timer_state: &Arc<Mutex<TimerState>>,
+    sleep_wake_state: &Arc<Mutex<SleepWakeState>>,
+) -> bool {
+    let stop_time = sleep_start_time(sleep_wake_state);
+    if timesheet.stop_timer_at(stop_time, None).await.is_some() {
+        stop_timer_state(timer_state);
+        let _ = app.emit("session-updated", ());
+        true
+    } else {
+        false
+    }
+}
+
+fn sleep_continue_action(app: &AppHandle, sleep_wake_state: &Arc<Mutex<SleepWakeState>>) {
+    // User was working during sleep - keep timer running with sleep time counted
+    clear_sleep_state(sleep_wake_state);
+    update_tray_menu(app, true);
+    eprintln!("✓ User chose to continue timer (count sleep time)");
+}
+
+async fn sleep_stop_action(
+    app: &AppHandle,
+    timesheet: &Arc<TimesheetIntegration>,
+    timer_state: &Arc<Mutex<TimerState>>,
+    sleep_wake_state: &Arc<Mutex<SleepWakeState>>,
+) -> Result<(), String> {
+    // Stop the timer now - user did not work during sleep
+    if timesheet
+        .stop_timer(Some("Stopped due to system sleep".to_string()))
+        .await
+        .is_some()
+    {
+        stop_timer_state(timer_state);
+        let _ = app.emit("session-updated", ());
+    }
+    clear_sleep_state(sleep_wake_state);
+    update_tray_menu(app, false);
+    Ok(())
+}
+
+async fn sleep_stop_at_sleep_action(
+    app: &AppHandle,
+    timesheet: &Arc<TimesheetIntegration>,
+    timer_state: &Arc<Mutex<TimerState>>,
+    sleep_wake_state: &Arc<Mutex<SleepWakeState>>,
+) -> Result<(), String> {
+    // User took a break - stop timer at the moment computer went to sleep
+    if stop_timer_at_sleep(app, timesheet, timer_state, sleep_wake_state).await {
+        eprintln!("✓ User chose to stop timer at sleep time (break)");
+    } else {
+        eprintln!("No active timer to stop");
+    }
+    clear_sleep_state(sleep_wake_state);
+    update_tray_menu(app, false);
+    Ok(())
+}
+
+async fn sleep_worked_other_action(
+    app: &AppHandle,
+    timesheet: &Arc<TimesheetIntegration>,
+    timer_state: &Arc<Mutex<TimerState>>,
+    sleep_wake_state: &Arc<Mutex<SleepWakeState>>,
+) -> Result<(), String> {
+    // User worked on something else during sleep — stop the current timer at the
+    // moment the computer slept, then open the sessions view so they can manually
+    // add the backfill entry for the sleep period.
+    let _ = stop_timer_at_sleep(app, timesheet, timer_state, sleep_wake_state).await;
+    clear_sleep_state(sleep_wake_state);
+    update_tray_menu(app, false);
+
+    // Navigate the main window to sessions so user can add the missing worklog entry
+    show_main_window(app, "/sessions");
+    let _ = app.emit("open-add-session", ());
+    Ok(())
+}
+
+async fn sleep_stop_start_new_action(
+    app: &AppHandle,
+    timesheet: &Arc<TimesheetIntegration>,
+    timer_state: &Arc<Mutex<TimerState>>,
+    sleep_wake_state: &Arc<Mutex<SleepWakeState>>,
+) -> Result<(), String> {
+    // Stop current timer at sleep time, then immediately start a fresh timer.
+    let _ = stop_timer_at_sleep(app, timesheet, timer_state, sleep_wake_state).await;
+    clear_sleep_state(sleep_wake_state);
+
+    // Start a new timer immediately (no issue key — user can assign later)
+    if let Err(e) = timesheet.start_timer(None, None).await {
+        eprintln!("Failed to start new timer after sleep: {e}");
+    } else {
+        timer_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start();
+        let _ = app.emit("timer-started", ());
+    }
+
+    update_tray_menu(
+        app,
+        timer_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_running(),
+    );
+    Ok(())
+}
+
+/// Apply a sleep-wake user choice.
+///
+/// Shared by the tray sleep menu and the `sleep_action` Tauri command so both
+/// paths behave identically.
+async fn execute_sleep_action(
+    app: &AppHandle,
+    action: &str,
+    timesheet: &Arc<TimesheetIntegration>,
+    timer_state: &Arc<Mutex<TimerState>>,
+    sleep_wake_state: &Arc<Mutex<SleepWakeState>>,
+) -> Result<(), String> {
+    let result = match action {
+        "continue" => {
+            sleep_continue_action(app, sleep_wake_state);
+            Ok(())
+        }
+        "stop" => sleep_stop_action(app, timesheet, timer_state, sleep_wake_state).await,
+        "stop_at_sleep" => {
+            sleep_stop_at_sleep_action(app, timesheet, timer_state, sleep_wake_state).await
+        }
+        "worked_other" => {
+            sleep_worked_other_action(app, timesheet, timer_state, sleep_wake_state).await
+        }
+        "stop_start_new" => {
+            sleep_stop_start_new_action(app, timesheet, timer_state, sleep_wake_state).await
+        }
+        other => Err(format!("Unknown sleep action: {other}")),
+    };
+    if result.is_ok() {
+        // Clear any pending sleep prompt in the UI regardless of whether the
+        // action came from the tray menu or the sleep_action command.
+        let _ = app.emit("sleep-handled", action);
+    }
+    result
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn sleep_action(
+    action: String,
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    timer_state: tauri::State<'_, Arc<Mutex<TimerState>>>,
+    sleep_wake_state: tauri::State<'_, Arc<Mutex<SleepWakeState>>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    execute_sleep_action(&app, &action, &timesheet, &timer_state, &sleep_wake_state).await
 }
 
 #[tauri::command]
@@ -308,21 +560,23 @@ async fn add_session(
     let started_at: DateTime<chrono::Utc> = start_date
         .parse()
         .map_err(|e| format!("Invalid start date: {e}"))?;
-    let stopped_at: Option<DateTime<chrono::Utc>> = end_date
-        .map(|s| s.parse().map_err(|e| format!("Invalid end date: {e}")))
-        .transpose()?;
+    let stopped_at: DateTime<chrono::Utc> = end_date
+        .ok_or_else(|| {
+            "New sessions require an end time; use the timer to track active work.".to_string()
+        })?
+        .parse()
+        .map_err(|e| format!("Invalid end date: {e}"))?;
+    if stopped_at <= started_at {
+        return Err("End time must be after start time".to_string());
+    }
 
-    // Create worklog entry
+    // Create worklog entry and stop it so manual sessions are always completed.
     let mut entry = worklog_core::WorklogEntry::start_at(
         started_at.with_timezone(&chrono::Local),
         issue_key,
         comment,
     );
-
-    // Set stopped_at if provided
-    if let Some(stopped) = stopped_at {
-        entry.stop(stopped.with_timezone(&chrono::Local));
-    }
+    entry.stop(stopped_at.with_timezone(&chrono::Local));
 
     // Add to database
     let id = timesheet
@@ -363,45 +617,147 @@ async fn update_session(
 #[allow(clippy::needless_pass_by_value)]
 async fn delete_session(
     timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    timer_state: tauri::State<'_, Arc<Mutex<TimerState>>>,
+    app: AppHandle,
     id: String,
     scope: Option<String>,
 ) -> Result<(), String> {
+    let was_active = timesheet
+        .get_active_timer()
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|active| active.id == id);
+
     timesheet
         .delete_session(&id, scope.as_deref())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    // Hiding/removing the active row must not leave the tray ticking or the
+    // backend timer running with no matching database row.
+    if was_active {
+        stop_timer_state(&timer_state);
+        update_tray_menu(&app, false);
+        let _ = app.emit("session-updated", ());
+    }
+    Ok(())
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 async fn refresh_from_jira(
     timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    sync_state: tauri::State<'_, Arc<Mutex<SyncStatusState>>>,
+    app: AppHandle,
     days_back: Option<i64>,
 ) -> Result<worklog_core::RefreshResult, String> {
-    timesheet
-        .refresh(days_back)
-        .await
-        .map_err(|e| e.to_string())
+    sync_begin(&app, &sync_state, "fetch", "Fetching issues…");
+    match timesheet.refresh(days_back).await {
+        Ok(result) => {
+            if let Some(message) = summarize_sync_errors(&result.fetch_errors, &[]) {
+                sync_failed(&app, &sync_state, &message);
+            } else {
+                sync_succeeded(&app, &sync_state);
+            }
+            Ok(result)
+        }
+        Err(e) => {
+            let message = e.to_string();
+            sync_failed(&app, &sync_state, &message);
+            Err(message)
+        }
+    }
 }
 
 #[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 async fn refresh_all_from_jira(
     timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    sync_state: tauri::State<'_, Arc<Mutex<SyncStatusState>>>,
+    app: AppHandle,
 ) -> Result<worklog_core::RefreshResult, String> {
-    timesheet.refresh_all().await.map_err(|e| e.to_string())
+    sync_begin(&app, &sync_state, "fetch", "Fetching issues…");
+    match timesheet.refresh_all().await {
+        Ok(result) => {
+            if let Some(message) = summarize_sync_errors(&result.fetch_errors, &[]) {
+                sync_failed(&app, &sync_state, &message);
+            } else {
+                sync_succeeded(&app, &sync_state);
+            }
+            Ok(result)
+        }
+        Err(e) => {
+            let message = e.to_string();
+            sync_failed(&app, &sync_state, &message);
+            Err(message)
+        }
+    }
 }
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
 async fn push_drafts(
     timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    sync_state: tauri::State<'_, Arc<Mutex<SyncStatusState>>>,
+    app: AppHandle,
     force_draft_ids: Option<Vec<String>>,
 ) -> Result<worklog_core::PushResult, String> {
     let force_draft_ids = force_draft_ids.unwrap_or_default();
-    timesheet
-        .push_drafts(&force_draft_ids)
+    sync_begin(&app, &sync_state, "upload", "Uploading drafts…");
+    match timesheet.push_drafts(&force_draft_ids).await {
+        Ok(result) => {
+            if let Some(message) =
+                summarize_sync_errors(&result.fetch_errors, &result.upload_errors)
+            {
+                sync_failed(&app, &sync_state, &message);
+            } else {
+                sync_succeeded(&app, &sync_state);
+            }
+            Ok(result)
+        }
+        Err(e) => {
+            let message = e.to_string();
+            sync_failed(&app, &sync_state, &message);
+            Err(message)
+        }
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn get_sync_status(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    sync_state: tauri::State<'_, Arc<Mutex<SyncStatusState>>>,
+) -> Result<SyncStatus, String> {
+    let (last_success_at, last_error, syncing) = {
+        let state = sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            state.last_success_at,
+            state.last_error.clone(),
+            state.syncing,
+        )
+    };
+
+    let draft_count = timesheet
+        .count_unsynced_drafts()
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let hidden_count = timesheet
+        .get_hidden_timers()
+        .await
+        .map_err(|e| e.to_string())?
+        .len();
+
+    Ok(SyncStatus {
+        last_success_at,
+        last_error,
+        draft_count,
+        hidden_count,
+        syncing,
+    })
 }
 
 #[tauri::command]
@@ -419,12 +775,31 @@ async fn get_hidden_sessions(
 #[allow(clippy::needless_pass_by_value)]
 async fn restore_session(
     timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    timer_state: tauri::State<'_, Arc<Mutex<TimerState>>>,
+    app: AppHandle,
     id: String,
 ) -> Result<(), String> {
     timesheet
         .unhide_worklog(&id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    // Restoring a hidden active row must restore the backend timer/tray too.
+    let restored = timesheet
+        .get_active_timer()
+        .await
+        .ok()
+        .flatten()
+        .filter(|active| active.id == id);
+    if let Some(session) = restored {
+        timer_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restore_from(session.start_date);
+        update_tray_menu(&app, true);
+        let _ = app.emit("timer-started", ());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -787,6 +1162,176 @@ async fn verify_jira_connection(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn list_jira_projects(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+) -> Result<Vec<JiraProjectInfo>, String> {
+    use worklog_core::IssueTrackerClient;
+    use worklog_jira_adapter::JiraAdapter;
+
+    if timesheet.is_local_only() {
+        return Err(
+            "Jira not configured. Please configure Jira in Settings to list projects.".to_string(),
+        );
+    }
+
+    let cfg = worklog_config::config::load_with_keychain_lookup()
+        .map_err(|e| format!("Failed to load Jira configuration: {e}"))?;
+    let username = cfg.issue_tracker.get_username().unwrap_or("");
+    let token = cfg.issue_tracker.get_token().unwrap_or("");
+    if username.trim().is_empty() || token.trim().is_empty() {
+        return Err("Jira credentials are missing. Please configure Jira in Settings.".to_string());
+    }
+
+    let adapter = JiraAdapter::from_url(&cfg.issue_tracker.url, &cfg.issue_tracker.config)
+        .map_err(|e| e.to_string())?;
+    let mut projects: Vec<JiraProjectInfo> = adapter
+        .list_projects()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(key, name)| JiraProjectInfo { key, name })
+        .collect();
+    projects.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(projects)
+}
+
+// ============== App Info & Data Recovery ==============
+
+#[tauri::command]
+#[allow(clippy::unnecessary_wraps)]
+fn get_app_info() -> Result<AppInfo, String> {
+    use worklog_config::config;
+
+    Ok(AppInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        database_path: config::worklog_file().to_string_lossy().into_owned(),
+        config_path: config::configuration_file().to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command]
+fn backup_database_now() -> Result<Option<String>, String> {
+    use worklog_config::config;
+
+    worklog_sqlite_storage::create_backup(&config::worklog_file())
+        .map(|path| path.map(|path| path.to_string_lossy().into_owned()))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_backup_folder() -> Result<(), String> {
+    use worklog_config::config;
+
+    let db_path = config::worklog_file();
+    let parent = db_path
+        .parent()
+        .ok_or_else(|| "Unable to determine the backup folder".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create backup folder: {e}"))?;
+    open::that(parent).map_err(|e| format!("Failed to open backup folder: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Csv,
+    Json,
+}
+
+impl ExportFormat {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "csv" => Ok(Self::Csv),
+            "json" => Ok(Self::Json),
+            _ => Err(format!(
+                "Unsupported export format \"{raw}\". Use \"csv\" or \"json\"."
+            )),
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+}
+
+fn csv_escape(value: &str) -> String {
+    if value.chars().any(|c| matches!(c, ',' | '"' | '\n' | '\r')) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn sessions_to_csv(sessions: &[WorkSession]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from(
+        "id,issue_key,start_date,end_date,comment,duration_seconds,synced_to_tracker\n",
+    );
+    for session in sessions {
+        let id = csv_escape(&session.id);
+        let issue_key = csv_escape(session.issue_key.as_deref().unwrap_or(""));
+        let start = csv_escape(&session.start_date.to_rfc3339());
+        let end = session
+            .end_date
+            .map_or_else(String::new, |end| csv_escape(&end.to_rfc3339()));
+        let comment = csv_escape(session.comment.as_deref().unwrap_or(""));
+        let duration_seconds = session.get_duration().num_seconds().max(0);
+        let synced = session.synced_to_tracker;
+        let _ = writeln!(
+            out,
+            "{id},{issue_key},{start},{end},{comment},{duration_seconds},{synced}"
+        );
+    }
+    out
+}
+
+fn export_filename<Tz: chrono::TimeZone>(format: ExportFormat, now: &DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let timestamp = now.format("%Y%m%d-%H%M%S-%3f");
+    format!("timesheet-export-{timestamp}.{}", format.extension())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+async fn export_sessions(
+    timesheet: tauri::State<'_, Arc<TimesheetIntegration>>,
+    format: String,
+) -> Result<String, String> {
+    use worklog_config::config;
+
+    let export_format = ExportFormat::parse(&format)?;
+    let sessions = timesheet
+        .get_all_timers()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let db_path = config::worklog_file();
+    let data_dir = db_path
+        .parent()
+        .ok_or_else(|| "Unable to determine the data directory".to_string())?;
+    let exports_dir = data_dir.join("exports");
+    std::fs::create_dir_all(&exports_dir)
+        .map_err(|e| format!("Failed to create exports folder: {e}"))?;
+
+    let filename = export_filename(export_format, &chrono::Local::now());
+    let path = exports_dir.join(filename);
+
+    let content = match export_format {
+        ExportFormat::Csv => sessions_to_csv(&sessions),
+        ExportFormat::Json => serde_json::to_string_pretty(&sessions)
+            .map_err(|e| format!("Failed to serialize sessions: {e}"))?,
+    };
+    std::fs::write(&path, content).map_err(|e| format!("Failed to write export file: {e}"))?;
+
+    Ok(path.to_string_lossy().into_owned())
+}
+
 // ============== OAuth Commands ==============
 
 #[tauri::command]
@@ -834,13 +1379,326 @@ async fn get_oauth_user_info(access_token: String) -> Result<String, String> {
     .to_string())
 }
 
-fn update_tray_menu(app: &AppHandle, _in_progress: bool) {
-    // Recreate the tray menu
-    if let Ok(menu) = create_tray_menu(app) {
-        if let Some(tray) = app.tray_by_id("main-tray") {
-            let _ = tray.set_menu(Some(menu));
+fn sync_begin(
+    app: &AppHandle,
+    sync_state: &Arc<Mutex<SyncStatusState>>,
+    phase: &str,
+    message: &str,
+) {
+    {
+        let mut state = sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.syncing = true;
+    }
+    let _ = app.emit(
+        "sync-progress",
+        serde_json::json!({ "phase": phase, "message": message }),
+    );
+    let _ = app.emit("sync-status-changed", ());
+    update_tray_menu(app, false);
+}
+
+const MAX_SYNC_ERRORS_LISTED: usize = 3;
+
+fn describe_sync_errors(errors: &[String]) -> String {
+    let listed = errors
+        .iter()
+        .take(MAX_SYNC_ERRORS_LISTED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if errors.len() > MAX_SYNC_ERRORS_LISTED {
+        format!("{listed}; +{} more", errors.len() - MAX_SYNC_ERRORS_LISTED)
+    } else {
+        listed
+    }
+}
+
+fn summarize_sync_errors(fetch_errors: &[String], upload_errors: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !fetch_errors.is_empty() {
+        parts.push(format!(
+            "Jira fetch errors ({}): {}",
+            fetch_errors.len(),
+            describe_sync_errors(fetch_errors)
+        ));
+    }
+    if !upload_errors.is_empty() {
+        parts.push(format!(
+            "Draft upload errors ({}): {}",
+            upload_errors.len(),
+            describe_sync_errors(upload_errors)
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn mark_sync_succeeded(state: &mut SyncStatusState, completed_at: DateTime<Utc>) {
+    state.syncing = false;
+    state.last_success_at = Some(completed_at);
+    state.last_error = None;
+}
+
+fn mark_sync_error(state: &mut SyncStatusState, error: &str) {
+    state.syncing = false;
+    state.last_error = Some(error.to_string());
+}
+
+fn sync_succeeded(app: &AppHandle, sync_state: &Arc<Mutex<SyncStatusState>>) {
+    {
+        let mut state = sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mark_sync_succeeded(&mut state, Utc::now());
+    }
+    let _ = app.emit("sync-status-changed", ());
+    update_tray_menu(app, false);
+}
+
+fn sync_failed(app: &AppHandle, sync_state: &Arc<Mutex<SyncStatusState>>, error: &str) {
+    {
+        let mut state = sync_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mark_sync_error(&mut state, error);
+    }
+    let _ = app.emit("sync-status-changed", ());
+    update_tray_menu(app, false);
+}
+
+const MAIN_WINDOW_LABEL: &str = "main";
+
+/// Closing the main window hides it to the tray instead of exiting the app.
+fn should_hide_window_on_close(label: &str) -> bool {
+    label == MAIN_WINDOW_LABEL
+}
+
+/// Show, unminimize, and focus the single main window without changing route.
+fn focus_main_window(app: &AppHandle) {
+    match app.get_webview_window(MAIN_WINDOW_LABEL) {
+        Some(window) => {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        None => eprintln!("⚠ Main window is not available; cannot show it"),
+    }
+}
+
+/// Show, unminimize, and focus the single main window, then tell the frontend
+/// to navigate to `route`.
+fn show_main_window(app: &AppHandle, route: &str) {
+    focus_main_window(app);
+    let _ = app.emit("navigate", route);
+}
+
+#[derive(Clone, Copy)]
+enum SyncMenuStatus {
+    Disabled,
+    Syncing,
+    NeedsAttention {
+        draft_count: usize,
+        local_only_count: usize,
+    },
+    Drafts {
+        draft_count: usize,
+        local_only_count: usize,
+    },
+    NotSynced {
+        local_only_count: usize,
+    },
+    UpToDate {
+        local_only_count: usize,
+    },
+}
+
+struct SyncMenuDisplay {
+    subtext: String,
+    marker: Option<[u8; 4]>,
+}
+
+const SYNC_MARKER_ORANGE: [u8; 4] = [255, 159, 10, 255];
+const SYNC_MARKER_RED: [u8; 4] = [255, 69, 58, 255];
+
+fn plural_drafts(count: usize) -> String {
+    match count {
+        1 => "1 draft".to_string(),
+        other => format!("{other} drafts"),
+    }
+}
+
+fn local_only_suffix(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => " · 1 without issue key".to_string(),
+        other => format!(" · {other} without issue key"),
+    }
+}
+
+/// Primary tray item stays "Sync"; status is rendered as a disabled subtext
+/// line beneath it, plus an optional colored dot marker.
+fn sync_menu_display(status: SyncMenuStatus) -> SyncMenuDisplay {
+    let make = |subtext: String, marker: Option<[u8; 4]>| SyncMenuDisplay { subtext, marker };
+    match status {
+        SyncMenuStatus::Disabled => make("Jira not configured".to_string(), None),
+        SyncMenuStatus::Syncing => make("Syncing…".to_string(), None),
+        SyncMenuStatus::NeedsAttention {
+            draft_count,
+            local_only_count,
+        } => {
+            let draft_part = if draft_count > 0 {
+                format!(" · {} to upload", plural_drafts(draft_count))
+            } else {
+                String::new()
+            };
+            make(
+                format!(
+                    "Needs attention{draft_part}{}",
+                    local_only_suffix(local_only_count)
+                ),
+                Some(SYNC_MARKER_RED),
+            )
+        }
+        SyncMenuStatus::Drafts {
+            draft_count,
+            local_only_count,
+        } => make(
+            format!(
+                "{} to upload{}",
+                plural_drafts(draft_count),
+                local_only_suffix(local_only_count)
+            ),
+            Some(SYNC_MARKER_ORANGE),
+        ),
+        SyncMenuStatus::NotSynced { local_only_count } => make(
+            format!("Not synced yet{}", local_only_suffix(local_only_count)),
+            Some(SYNC_MARKER_ORANGE),
+        ),
+        SyncMenuStatus::UpToDate { local_only_count } => make(
+            format!("Up to date{}", local_only_suffix(local_only_count)),
+            None,
+        ),
+    }
+}
+
+fn sync_marker_icon(marker: Option<[u8; 4]>) -> Option<Image<'static>> {
+    const SIZE: u32 = 16;
+    let [red, green, blue, alpha] = marker?;
+    let mut rgba = vec![0_u8; (SIZE * SIZE * 4) as usize];
+    // Center at (7.5, 7.5), radius 4.5 — doubled integer coordinates avoid float casts.
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = 2 * i32::try_from(x).ok()? + 1 - 15;
+            let dy = 2 * i32::try_from(y).ok()? + 1 - 15;
+            if dx * dx + dy * dy <= 81 {
+                let idx = usize::try_from((y * SIZE + x) * 4).ok()?;
+                rgba[idx] = red;
+                rgba[idx + 1] = green;
+                rgba[idx + 2] = blue;
+                rgba[idx + 3] = alpha;
+            }
         }
     }
+    Some(Image::new_owned(rgba, SIZE, SIZE))
+}
+
+struct SyncMenuItems {
+    item: IconMenuItem<tauri::Wry>,
+    subtext: Option<MenuItem<tauri::Wry>>,
+}
+
+fn create_sync_menu_items(
+    app: &AppHandle,
+    sync_enabled: bool,
+) -> Result<SyncMenuItems, Box<dyn std::error::Error>> {
+    let (syncing, has_error, has_success) =
+        app.try_state::<Arc<Mutex<SyncStatusState>>>()
+            .map_or((false, false, false), |state| {
+                let state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    state.syncing,
+                    state.last_error.is_some(),
+                    state.last_success_at.is_some(),
+                )
+            });
+    let (draft_count, local_only_count) = if sync_enabled {
+        app.try_state::<Arc<TimesheetIntegration>>()
+            .map_or((0, 0), |integration| {
+                tauri::async_runtime::block_on(async {
+                    (
+                        integration.count_unsynced_drafts().await.unwrap_or(0),
+                        integration.count_local_only_sessions().await.unwrap_or(0),
+                    )
+                })
+            })
+    } else {
+        (0, 0)
+    };
+    let status = if !sync_enabled {
+        SyncMenuStatus::Disabled
+    } else if syncing {
+        SyncMenuStatus::Syncing
+    } else if has_error {
+        SyncMenuStatus::NeedsAttention {
+            draft_count,
+            local_only_count,
+        }
+    } else if draft_count > 0 {
+        SyncMenuStatus::Drafts {
+            draft_count,
+            local_only_count,
+        }
+    } else if has_success {
+        SyncMenuStatus::UpToDate { local_only_count }
+    } else {
+        SyncMenuStatus::NotSynced { local_only_count }
+    };
+    let display = sync_menu_display(status);
+    let icon = sync_marker_icon(display.marker);
+    let sync_item = IconMenuItem::with_id(
+        app,
+        "refresh",
+        "Sync",
+        sync_enabled && !syncing,
+        icon,
+        None::<&str>,
+    )?;
+    let subtext_item = if display.subtext.is_empty() {
+        None
+    } else {
+        Some(MenuItem::with_id(
+            app,
+            "sync_status",
+            display.subtext,
+            false,
+            None::<&str>,
+        )?)
+    };
+    Ok(SyncMenuItems {
+        item: sync_item,
+        subtext: subtext_item,
+    })
+}
+
+fn update_tray_menu(app: &AppHandle, _in_progress: bool) {
+    // Rebuild the tray menu off the async runtime thread. `create_tray_menu`
+    // performs an async repository query via `block_on`, which panics/hangs
+    // when called directly from an async Tauri command.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Ok(menu) = create_tray_menu(&app) {
+            if let Some(tray) = app.tray_by_id("main-tray") {
+                let _ = tray.set_menu(Some(menu));
+            }
+        }
+    });
 }
 
 fn create_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, Box<dyn std::error::Error>> {
@@ -948,14 +1806,16 @@ fn create_tray_menu(app: &AppHandle) -> Result<Menu<tauri::Wry>, Box<dyn std::er
     let sync_enabled = app
         .try_state::<Arc<TimesheetIntegration>>()
         .is_some_and(|integration| !integration.is_local_only());
-
-    let refresh = MenuItem::with_id(app, "refresh", "Sync", sync_enabled, None::<&str>)?;
+    let sync_items = create_sync_menu_items(app, sync_enabled)?;
     let week_view = MenuItem::with_id(app, "week_view", "Week View", true, None::<&str>)?;
     let sessions = MenuItem::with_id(app, "sessions", "Sessions", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
-    menu_items.push(Box::new(refresh));
+    menu_items.push(Box::new(sync_items.item));
+    if let Some(subtext) = sync_items.subtext {
+        menu_items.push(Box::new(subtext));
+    }
     menu_items.push(Box::new(PredefinedMenuItem::separator(app)?));
     menu_items.push(Box::new(week_view));
     menu_items.push(Box::new(sessions));
@@ -979,7 +1839,7 @@ fn create_start_submenu(
 
     // Get recent issues from the database
     let recent_issues =
-        match tauri::async_runtime::block_on(async { timesheet.get_all_issues().await }) {
+        match tauri::async_runtime::block_on(async { timesheet.get_cached_issues().await }) {
             Ok(issues) => {
                 // Get unique issues by key, limit to most recent 10
                 let mut seen_keys = std::collections::HashSet::new();
@@ -1070,124 +1930,23 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     }
 
     match event_id {
-        "sleep_continue" => {
-            // User was working during sleep - keep timer running with sleep time counted
-            let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
-            sleep_wake_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            update_tray_menu(app, true);
-            eprintln!("✓ User chose to continue timer (count sleep time)");
-        }
-        "sleep_stop_at_sleep" => {
-            // User took a break - stop timer at the moment computer went to sleep
+        "sleep_continue"
+        | "sleep_stop_at_sleep"
+        | "sleep_worked_other"
+        | "sleep_stop_start_new" => {
             let timesheet = app.state::<Arc<TimesheetIntegration>>();
             let timer_state = app.state::<Arc<Mutex<TimerState>>>();
             let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
-
-            // Get the sleep start time to stop timer at that exact moment
-            let stop_time = sleep_wake_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sleep_start_time;
-
-            if let Some(_session) = tauri::async_runtime::block_on(async {
-                timesheet.stop_timer_at(stop_time, None).await
-            }) {
-                timer_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .stop();
-                sleep_wake_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-                update_tray_menu(app, false);
-                let _ = app.emit("session-updated", ());
-                eprintln!("✓ User chose to stop timer at sleep time (break)");
-            } else {
-                eprintln!("No active timer to stop");
-            }
-        }
-        "sleep_worked_other" => {
-            // User worked on something else during sleep — stop the current timer at the
-            // moment the computer slept, then open the sessions view so they can manually
-            // add the backfill entry for the sleep period.
-            let timesheet = app.state::<Arc<TimesheetIntegration>>();
-            let timer_state = app.state::<Arc<Mutex<TimerState>>>();
-            let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
-
-            let stop_time = sleep_wake_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sleep_start_time;
-
-            if let Some(_session) = tauri::async_runtime::block_on(async {
-                timesheet.stop_timer_at(stop_time, None).await
-            }) {
-                timer_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .stop();
-                let _ = app.emit("session-updated", ());
-            }
-
-            sleep_wake_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            update_tray_menu(app, false);
-
-            // Open sessions view so user can add the missing worklog entry
-            let _ = app.emit("open-add-session", ());
-        }
-        "sleep_stop_start_new" => {
-            // Stop current timer at sleep time, then immediately start a fresh timer.
-            let timesheet = app.state::<Arc<TimesheetIntegration>>();
-            let timer_state = app.state::<Arc<Mutex<TimerState>>>();
-            let sleep_wake_state = app.state::<Arc<Mutex<SleepWakeState>>>();
-
-            let stop_time = sleep_wake_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sleep_start_time;
-
-            if let Some(_session) = tauri::async_runtime::block_on(async {
-                timesheet.stop_timer_at(stop_time, None).await
-            }) {
-                timer_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .stop();
-                let _ = app.emit("session-updated", ());
-            }
-
-            sleep_wake_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-
-            // Start a new timer immediately (no issue key — user can assign later)
-            if let Err(e) =
-                tauri::async_runtime::block_on(async { timesheet.start_timer(None, None).await })
-            {
-                eprintln!("Failed to start new timer after sleep: {e}");
-            } else {
-                timer_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .start();
-                let _ = app.emit("timer-started", ());
-            }
-
-            update_tray_menu(
+            let action = event_id.strip_prefix("sleep_").unwrap_or(event_id);
+            if let Err(e) = tauri::async_runtime::block_on(execute_sleep_action(
                 app,
-                timer_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_running(),
-            );
+                action,
+                &timesheet,
+                &timer_state,
+                &sleep_wake_state,
+            )) {
+                eprintln!("Failed to handle sleep action {action}: {e}");
+            }
         }
         "start" => {
             let timesheet = app.state::<Arc<TimesheetIntegration>>();
@@ -1225,167 +1984,18 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             }
         }
         "refresh" => {
-            // Open/focus sessions view first
-            if let Some(window) = app.get_webview_window("sessions") {
-                let _ = window.show();
-                let _ = window.set_focus();
-                // Navigate to sessions view
-                let _ = app.emit("navigate", "/sessions");
-            } else {
-                // Create sessions window if it doesn't exist
-                #[cfg(target_os = "macos")]
-                {
-                    use tauri::TitleBarStyle;
-                    if let Ok(window) = WebviewWindowBuilder::new(
-                        app,
-                        "sessions",
-                        WebviewUrl::App("src/index.html#/sessions".into()),
-                    )
-                    .title("Sessions")
-                    .inner_size(1200.0, 900.0)
-                    .title_bar_style(TitleBarStyle::Overlay)
-                    .traffic_light_position(LogicalPosition::new(19.0, 29.0))
-                    .build()
-                    {
-                        let _ = window.set_focus();
-                    }
-                }
-            }
-
-            // Refresh is pull-only: it never uploads drafts or deletes Jira worklogs.
-            let timesheet = app.state::<Arc<TimesheetIntegration>>();
-            let _ = app.emit("sync-started", ());
-            match tauri::async_runtime::block_on(async { timesheet.refresh(Some(30)).await }) {
-                Ok(result) => {
-                    if !result.fetch_errors.is_empty() {
-                        eprintln!(
-                            "Refresh completed with {} fetch error(s)",
-                            result.fetch_errors.len()
-                        );
-                        for error in &result.fetch_errors {
-                            eprintln!("Fetch error: {error}");
-                        }
-                    }
-                    eprintln!(
-                        "Refresh complete: {} added, {} updated, {} hidden",
-                        result.added, result.updated, result.hidden_remote_removed
-                    );
-                    let _ = app.emit(
-                        "sync-completed",
-                        serde_json::json!({
-                            "success": true,
-                            "added": result.added,
-                            "updated": result.updated,
-                            "hidden_remote_removed": result.hidden_remote_removed,
-                            "fetch_errors": result.fetch_errors,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    eprintln!("Refresh failed: {e}");
-                    let _ = app.emit(
-                        "sync-completed",
-                        serde_json::json!({
-                            "success": false,
-                            "error": e.to_string(),
-                        }),
-                    );
-                }
-            }
-
-            // Emit event to all windows to refresh their UI
-            if let Err(e) = app.emit("refresh-data", ()) {
-                eprintln!("Failed to emit refresh event: {e}");
-            }
+            // Open the same Sync with Jira dialog used by the in-app sync controls.
+            focus_main_window(app);
+            let _ = app.emit("open-sync-dialog", ());
         }
         "week_view" => {
-            if let Some(window) = app.get_webview_window("week_view") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    use tauri::TitleBarStyle;
-                    let window = WebviewWindowBuilder::new(
-                        app,
-                        "week_view",
-                        WebviewUrl::App("src/index.html#/week".into()),
-                    )
-                    .title("Week View")
-                    .inner_size(1200.0, 900.0)
-                    .title_bar_style(TitleBarStyle::Overlay)
-                    .traffic_light_position(LogicalPosition::new(19.0, 29.0))
-                    .build();
-
-                    if let Ok(win) = window {
-                        win.set_transparent_titlebar(true);
-                    }
-                }
-
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = WebviewWindowBuilder::new(
-                        app,
-                        "week_view",
-                        WebviewUrl::App("src/index.html#/week".into()),
-                    )
-                    .title("Week View")
-                    .inner_size(1200.0, 900.0)
-                    .build();
-                }
-            }
+            show_main_window(app, "/week");
         }
         "sessions" => {
-            if let Some(window) = app.get_webview_window("sessions") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    use tauri::TitleBarStyle;
-                    let window = WebviewWindowBuilder::new(
-                        app,
-                        "sessions",
-                        WebviewUrl::App("src/index.html#/sessions".into()),
-                    )
-                    .title("Sessions")
-                    .inner_size(1000.0, 700.0)
-                    .title_bar_style(TitleBarStyle::Overlay)
-                    .traffic_light_position(LogicalPosition::new(19.0, 29.0))
-                    .build();
-
-                    if let Ok(win) = window {
-                        win.set_transparent_titlebar(true);
-                    }
-                }
-
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = WebviewWindowBuilder::new(
-                        app,
-                        "sessions",
-                        WebviewUrl::App("src/index.html#/sessions".into()),
-                    )
-                    .title("Sessions")
-                    .inner_size(1000.0, 700.0)
-                    .build();
-                }
-            }
+            show_main_window(app, "/sessions");
         }
         "settings" => {
-            if let Some(window) = app.get_webview_window("settings") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            } else {
-                let _ = WebviewWindowBuilder::new(
-                    app,
-                    "settings",
-                    WebviewUrl::App("src/index.html#/settings".into()),
-                )
-                .title("Settings")
-                .inner_size(700.0, 800.0)
-                .build();
-            }
+            show_main_window(app, "/settings");
         }
         "quit" => {
             let timesheet = app.state::<Arc<TimesheetIntegration>>();
@@ -1452,10 +2062,14 @@ fn main() {
             // Initialize sleep wake state
             let sleep_wake_state = Arc::new(Mutex::new(SleepWakeState::new()));
 
+            // Track sync status for UI reporting
+            let sync_status_state = Arc::new(Mutex::new(SyncStatusState::default()));
+
             // Set up state management
             app.manage(timesheet_integration);
             app.manage(timer_state.clone());
             app.manage(sleep_wake_state.clone());
+            app.manage(sync_status_state);
 
             // Listen for sleep-wake-detected events
             let app_for_sleep = app.handle().clone();
@@ -1509,27 +2123,9 @@ fn main() {
             app.listen("notification", move |event| {
                 eprintln!("🔔 Notification event received: {:?}", event.payload());
 
-                // When notification is clicked, open/focus a window and show the dialog
-                if let Some(window) = app_for_notification.get_webview_window("sessions") {
-                    let _ = window.set_focus();
-                    let _ = window.unminimize();
-                    eprintln!("✅ Focused Sessions window");
-                } else if let Some(window) = app_for_notification.get_webview_window("week_view") {
-                    let _ = window.set_focus();
-                    let _ = window.unminimize();
-                    eprintln!("✅ Focused Week view window");
-                } else {
-                    // No window open, create Sessions window
-                    eprintln!("📱 Creating Sessions window...");
-                    let _ = WebviewWindowBuilder::new(
-                        &app_for_notification,
-                        "sessions",
-                        WebviewUrl::App("index.html#/sessions".into()),
-                    )
-                    .title("Timesheet - Sessions")
-                    .inner_size(900.0, 700.0)
-                    .build();
-                }
+                // When a notification is clicked, focus the main window
+                show_main_window(&app_for_notification, "/sessions");
+                eprintln!("✅ Focused main window");
             });
 
             // Create tray menu
@@ -1580,14 +2176,27 @@ fn main() {
 
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if should_hide_window_on_close(window.label()) {
+                    // Keep the tray app alive; Quit in the tray menu calls
+                    // `app.exit(0)` explicitly.
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             start_timer,
             stop_timer,
+            update_active_timer,
+            discard_active_timer,
             get_active_timer,
             get_current_time,
             is_in_progress,
             handle_sleep_stop,
             handle_sleep_continue,
+            sleep_action,
             test_sleep_notification,
             get_all_sessions,
             get_session,
@@ -1598,11 +2207,17 @@ fn main() {
             refresh_from_jira,
             refresh_all_from_jira,
             push_drafts,
+            get_sync_status,
             get_hidden_sessions,
             restore_session,
             link_draft,
             assign_issue_to_session,
             get_all_jira_issues,
+            list_jira_projects,
+            get_app_info,
+            backup_database_now,
+            open_backup_folder,
+            export_sessions,
             get_jira_config,
             save_jira_config,
             test_jira_connection,
@@ -1615,4 +2230,208 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sync_menu_display_reflects_sync_state_and_drafts() {
+        let disabled = sync_menu_display(SyncMenuStatus::Disabled);
+        assert_eq!(disabled.subtext, "Jira not configured");
+        assert!(disabled.marker.is_none());
+
+        let syncing = sync_menu_display(SyncMenuStatus::Syncing);
+        assert_eq!(syncing.subtext, "Syncing…");
+
+        let drafts = sync_menu_display(SyncMenuStatus::Drafts {
+            draft_count: 1,
+            local_only_count: 2,
+        });
+        assert_eq!(drafts.subtext, "1 draft to upload · 2 without issue key");
+        assert_eq!(drafts.marker, Some(SYNC_MARKER_ORANGE));
+
+        let attention = sync_menu_display(SyncMenuStatus::NeedsAttention {
+            draft_count: 1,
+            local_only_count: 0,
+        });
+        assert_eq!(attention.subtext, "Needs attention · 1 draft to upload");
+        assert_eq!(attention.marker, Some(SYNC_MARKER_RED));
+
+        let never = sync_menu_display(SyncMenuStatus::NotSynced {
+            local_only_count: 0,
+        });
+        assert_eq!(never.subtext, "Not synced yet");
+        assert_eq!(never.marker, Some(SYNC_MARKER_ORANGE));
+
+        let up_to_date = sync_menu_display(SyncMenuStatus::UpToDate {
+            local_only_count: 0,
+        });
+        assert_eq!(up_to_date.subtext, "Up to date");
+        assert!(up_to_date.marker.is_none());
+    }
+
+    #[test]
+    fn sync_menu_display_handles_plurals_and_local_only_counts() {
+        let drafts = sync_menu_display(SyncMenuStatus::Drafts {
+            draft_count: 3,
+            local_only_count: 2,
+        });
+        assert_eq!(drafts.subtext, "3 drafts to upload · 2 without issue key");
+        assert_eq!(drafts.marker, Some(SYNC_MARKER_ORANGE));
+
+        let attention = sync_menu_display(SyncMenuStatus::NeedsAttention {
+            draft_count: 0,
+            local_only_count: 1,
+        });
+        assert_eq!(attention.subtext, "Needs attention · 1 without issue key");
+        assert_eq!(attention.marker, Some(SYNC_MARKER_RED));
+
+        let up_to_date = sync_menu_display(SyncMenuStatus::UpToDate {
+            local_only_count: 1,
+        });
+        assert_eq!(up_to_date.subtext, "Up to date · 1 without issue key");
+        assert!(up_to_date.marker.is_none());
+    }
+
+    #[test]
+    fn sync_marker_icon_draws_a_centered_dot() {
+        assert!(sync_marker_icon(None).is_none());
+
+        let image = sync_marker_icon(Some(SYNC_MARKER_ORANGE)).expect("marker icon");
+        assert_eq!(image.width(), 16);
+        assert_eq!(image.height(), 16);
+        let rgba = image.rgba();
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+
+        let center = (8 * 16 + 8) * 4;
+        assert_eq!(&rgba[center..center + 4], &SYNC_MARKER_ORANGE[..]);
+    }
+
+    use super::*;
+
+    fn utc(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value)
+            .expect("valid rfc3339")
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn summarize_sync_errors_returns_none_when_clean() {
+        assert_eq!(summarize_sync_errors(&[], &[]), None);
+    }
+
+    #[test]
+    fn summarize_sync_errors_reports_fetch_and_upload_errors() {
+        let fetch = vec!["ABC-1: timeout".to_string(), "ABC-2: 500".to_string()];
+        let upload = vec!["Draft draft-1: rejected".to_string()];
+        let summary = summarize_sync_errors(&fetch, &upload).expect("summary");
+        assert!(summary.contains("Jira fetch errors (2): ABC-1: timeout; ABC-2: 500"));
+        assert!(summary.contains("Draft upload errors (1): Draft draft-1: rejected"));
+    }
+
+    #[test]
+    fn summarize_sync_errors_caps_long_lists() {
+        let fetch = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "d".to_string(),
+        ];
+        let summary = summarize_sync_errors(&fetch, &[]).expect("summary");
+        assert_eq!(summary, "Jira fetch errors (4): a; b; c; +1 more");
+    }
+
+    #[test]
+    fn mark_sync_error_preserves_last_success_timestamp() {
+        let previous = utc("2026-12-20T09:00:00Z");
+        let mut state = SyncStatusState {
+            last_success_at: Some(previous),
+            last_error: None,
+            syncing: true,
+        };
+        mark_sync_error(&mut state, "Jira fetch errors (1): ABC-1: timeout");
+        assert_eq!(state.last_success_at, Some(previous));
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Jira fetch errors (1): ABC-1: timeout")
+        );
+        assert!(!state.syncing);
+    }
+
+    #[test]
+    fn mark_sync_succeeded_clears_previous_error() {
+        let completed = utc("2026-12-22T12:00:00Z");
+        let mut state = SyncStatusState {
+            last_success_at: None,
+            last_error: Some("old error".to_string()),
+            syncing: true,
+        };
+        mark_sync_succeeded(&mut state, completed);
+        assert_eq!(state.last_success_at, Some(completed));
+        assert_eq!(state.last_error, None);
+        assert!(!state.syncing);
+    }
+
+    #[test]
+    fn main_window_close_is_intercepted_to_hide_to_tray() {
+        assert!(should_hide_window_on_close("main"));
+        assert!(!should_hide_window_on_close("other"));
+    }
+
+    #[test]
+    fn export_format_parse_accepts_csv_and_json_only() {
+        assert_eq!(ExportFormat::parse("csv").unwrap(), ExportFormat::Csv);
+        assert_eq!(ExportFormat::parse(" JSON ").unwrap(), ExportFormat::Json);
+        assert!(ExportFormat::parse("xml").is_err());
+    }
+
+    #[test]
+    fn export_filename_includes_milliseconds_and_extension() {
+        let first = utc("2026-12-22T09:05:07.123Z");
+        let second = utc("2026-12-22T09:05:07.124Z");
+        assert_eq!(
+            export_filename(ExportFormat::Csv, &first),
+            "timesheet-export-20261222-090507-123.csv"
+        );
+        assert_eq!(
+            export_filename(ExportFormat::Json, &first),
+            "timesheet-export-20261222-090507-123.json"
+        );
+        assert_ne!(
+            export_filename(ExportFormat::Csv, &first),
+            export_filename(ExportFormat::Csv, &second)
+        );
+    }
+
+    #[test]
+    fn csv_escape_quotes_separators_and_doubles_quotes() {
+        assert_eq!(csv_escape("plain"), "plain");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_escape("line1\nline2"), "\"line1\nline2\"");
+    }
+
+    #[test]
+    fn sessions_to_csv_writes_header_and_escapes_fields() {
+        let start = utc("2026-12-22T09:00:00Z");
+        let end = utc("2026-12-22T10:30:00Z");
+        let mut session = WorkSession::new(start, Some(end));
+        session.id = "s1".to_string();
+        session.issue_key = Some("ABC-1".to_string());
+        session.comment = Some("Worked, with \"quotes\"".to_string());
+        session.synced_to_tracker = true;
+
+        let csv = sessions_to_csv(&[session]);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next(),
+            Some("id,issue_key,start_date,end_date,comment,duration_seconds,synced_to_tracker")
+        );
+        assert_eq!(
+            lines.next(),
+            Some(
+                "s1,ABC-1,2026-12-22T09:00:00+00:00,2026-12-22T10:30:00+00:00,\"Worked, with \"\"quotes\"\"\",5400,true"
+            )
+        );
+    }
 }

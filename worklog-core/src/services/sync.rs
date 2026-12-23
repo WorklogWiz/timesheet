@@ -458,6 +458,7 @@ impl SyncService {
         prepared.tags.clone_from(&stored.tags);
         prepared.created_at = stored.created_at;
         prepared.hidden_at = None;
+        prepared.hidden_reason = None;
 
         if new_issue_key == stored_issue_key {
             prepared.provider_worklog_id = Some(stored_provider_id);
@@ -503,8 +504,9 @@ impl SyncService {
     /// Delete a mirror locally or from Jira.
     ///
     /// `LocalHide` only sets the local hidden flag and never calls Jira. `Jira`
-    /// deletes the remote worklog first, then hides the local row; a typed
-    /// `RemoteNotFound` is reported as `already_gone` instead of an error.
+    /// deletes the remote worklog first, then hides the local row with the
+    /// `remote_deleted` reason; a typed `RemoteNotFound` is reported as
+    /// `already_gone` instead of an error.
     ///
     /// # Errors
     /// Returns `EntryNotFound` when the entry does not exist (including hidden
@@ -522,7 +524,9 @@ impl SyncService {
 
         match scope {
             DeleteScope::LocalHide => {
-                self.worklog_repository.hide(id).await?;
+                if !entry.is_remote_deleted() {
+                    self.worklog_repository.hide(id).await?;
+                }
                 Ok(DeleteResult {
                     already_gone: false,
                 })
@@ -549,13 +553,13 @@ impl SyncService {
                     .await
                 {
                     Ok(()) => {
-                        self.worklog_repository.hide(id).await?;
+                        self.worklog_repository.mark_remote_deleted(id).await?;
                         Ok(DeleteResult {
                             already_gone: false,
                         })
                     }
                     Err(WorklogError::RemoteNotFound { .. }) => {
-                        self.worklog_repository.hide(id).await?;
+                        self.worklog_repository.mark_remote_deleted(id).await?;
                         Ok(DeleteResult { already_gone: true })
                     }
                     Err(error) => Err(error),
@@ -590,10 +594,16 @@ impl SyncService {
     /// repository errors.
     pub async fn unhide(&self, id: &str) -> WorklogResult<()> {
         let _guard = self.lock_guard().await;
-        self.worklog_repository
+        let entry = self
+            .worklog_repository
             .find_by_id_including_hidden(id)
             .await?
             .ok_or_else(|| WorklogError::EntryNotFound(format!("Entry {id} not found")))?;
+        if entry.is_remote_deleted() {
+            return Err(WorklogError::ValidationError(
+                "Worklog was deleted from Jira and cannot be restored locally".to_string(),
+            ));
+        }
         self.worklog_repository.unhide(id).await?;
         Ok(())
     }
@@ -796,7 +806,7 @@ impl SyncService {
                 "Hiding mirror {id} for absent provider worklog {}",
                 entry.provider_worklog_id.as_deref().unwrap_or("unknown")
             );
-            self.worklog_repository.hide(id).await?;
+            self.worklog_repository.mark_remote_deleted(id).await?;
             hidden_remote_removed += 1;
         }
 
@@ -1049,6 +1059,7 @@ mod tests {
             tags: Vec::new(),
             provider_worklog_id: provider_worklog_id.map(str::to_string),
             hidden_at: None,
+            hidden_reason: None,
             created_at: started_at - Duration::hours(2),
             updated_at: started_at,
         }
@@ -1080,6 +1091,7 @@ mod tests {
             tags: Vec::new(),
             provider_worklog_id: Some(provider_id.to_string()),
             hidden_at: None,
+            hidden_reason: None,
             created_at: started_local,
             updated_at: started_local + Duration::minutes(5),
         }
@@ -1480,7 +1492,7 @@ mod tests {
                     .times(1)
                     .returning(|_| Ok("new-id".to_string()));
                 repo.expect_update().times(0);
-                repo.expect_hide()
+                repo.expect_mark_remote_deleted()
                     .with(eq("inside-id"))
                     .times(1)
                     .returning(|_| Ok(()));
@@ -1587,7 +1599,7 @@ mod tests {
                 repo.expect_find_all_including_hidden()
                     .times(1)
                     .returning(move || Ok(all_local.clone()));
-                repo.expect_hide()
+                repo.expect_mark_remote_deleted()
                     .with(eq("at-since"))
                     .times(1)
                     .returning(|_| Ok(()));
@@ -1669,7 +1681,7 @@ mod tests {
                 repo.expect_find_all_including_hidden()
                     .times(1)
                     .returning(move || Ok(all_local.clone()));
-                repo.expect_hide()
+                repo.expect_mark_remote_deleted()
                     .with(eq("empty-inside"))
                     .times(1)
                     .returning(|_| Ok(()));
@@ -3652,7 +3664,7 @@ mod tests {
                     .with(eq("m1"))
                     .times(1)
                     .returning(move |_| Ok(Some(stored_for_lookup.clone())));
-                repo.expect_hide()
+                repo.expect_mark_remote_deleted()
                     .with(eq("m1"))
                     .times(1)
                     .returning(|_| Ok(()));
@@ -3695,7 +3707,7 @@ mod tests {
                     .with(eq("m1"))
                     .times(1)
                     .returning(move |_| Ok(Some(stored_for_lookup.clone())));
-                repo.expect_hide()
+                repo.expect_mark_remote_deleted()
                     .with(eq("m1"))
                     .times(1)
                     .returning(|_| Ok(()));
@@ -3932,5 +3944,37 @@ mod tests {
 
         let error = service.unhide("missing").await.unwrap_err();
         assert!(matches!(error, WorklogError::EntryNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn test_unhide_rejects_remote_deleted_entry() {
+        let base = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+        let start = base.with_timezone(&Local);
+        let mut stored = hidden(local_entry(
+            "m1",
+            Some("p-old"),
+            Some("PROJ-1"),
+            start,
+            3600,
+        ));
+        stored.mark_remote_deleted(Local::now());
+        let stored_for_lookup = stored.clone();
+
+        let service = create_sync_service_with_mocks(
+            move |repo| {
+                repo.expect_find_by_id_including_hidden()
+                    .with(eq("m1"))
+                    .times(1)
+                    .returning(move |_| Ok(Some(stored_for_lookup.clone())));
+                repo.expect_unhide().times(0);
+            },
+            |_| {},
+            |tracker| {
+                tracker.expect_delete_worklog().times(0);
+            },
+        );
+
+        let error = service.unhide("m1").await.unwrap_err();
+        assert!(matches!(error, WorklogError::ValidationError(_)));
     }
 }

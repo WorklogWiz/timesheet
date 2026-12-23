@@ -78,7 +78,7 @@ jobs:
         if: matrix.tauri_bundle
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Build Tauri frontend
         if: matrix.tauri_bundle
@@ -86,6 +86,14 @@ jobs:
           cd tauri
           npm install
           npm run build
+        shell: bash
+
+      - name: Test frontend with coverage (macOS only)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          cd tauri
+          npm run test:coverage
+          perl -pi -e 's|^SF:src/|SF:tauri/src/|' coverage/lcov.info
         shell: bash
 
       - name: Build
@@ -125,7 +133,7 @@ jobs:
         uses: codecov/codecov-action@v3
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: lcov.info
+          files: lcov.info,tauri/coverage/lcov.info
           fail_ci_if_error: false
           verbose: true
 

@@ -70,6 +70,7 @@ pub fn worklog_entry_from_jira(
         tags: Vec::new(),
         provider_worklog_id: Some(jira_worklog.id.clone()),
         hidden_at: None,
+        hidden_reason: None,
         created_at: jira_worklog.created.with_timezone(&Local),
         updated_at: jira_worklog.updated.with_timezone(&Local),
     }

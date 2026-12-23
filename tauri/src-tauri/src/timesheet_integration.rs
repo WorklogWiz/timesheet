@@ -97,6 +97,7 @@ impl TimesheetIntegration {
                     synced_to_tracker: entry.provider_worklog_id.is_some(),
                     tracker_worklog_id: entry.provider_worklog_id.clone(),
                     time_codes: vec![], // Time codes are managed separately
+                    hidden_reason: None,
                 };
                 Some(session)
             }
@@ -129,11 +130,91 @@ impl TimesheetIntegration {
                     synced_to_tracker: entry.provider_worklog_id.is_some(),
                     tracker_worklog_id: entry.provider_worklog_id.clone(),
                     time_codes: vec![],
+                    hidden_reason: None,
                 };
                 Ok(Some(session))
             }
             None => Ok(None),
         }
+    }
+
+    /// Update the issue key and comment on the active local timer.
+    ///
+    /// This only modifies the local entry and never calls Jira.
+    ///
+    /// # Errors
+    /// Returns an error if there is no active timer or the local update fails.
+    pub async fn update_active_timer(
+        &self,
+        issue_key: Option<String>,
+        comment: Option<String>,
+    ) -> Result<WorkSession> {
+        let active = self
+            .services
+            .worklog
+            .get_active_timer()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("No active timer"))?;
+        let id = active
+            .id
+            .ok_or_else(|| anyhow::anyhow!("Active timer has no ID"))?;
+
+        let mut updated_entry = None;
+        self.services
+            .worklog
+            .modify_entry(&id, |entry| {
+                if !entry.is_active() {
+                    return Err(worklog_core::WorklogError::NoActiveEntry);
+                }
+                entry.issue_key.clone_from(&issue_key);
+                entry.comment.clone_from(&comment);
+                entry.updated_at = Local::now();
+                updated_entry = Some(entry.clone());
+                Ok(true)
+            })
+            .await?;
+
+        let updated = updated_entry.ok_or_else(|| anyhow::anyhow!("Active timer not found"))?;
+        Ok(entry_to_session(updated))
+    }
+
+    /// Discard the active local timer without creating a completed session.
+    ///
+    /// # Errors
+    /// Returns an error if there is no active timer or the local deletion fails.
+    pub async fn discard_active_timer(&self) -> Result<()> {
+        self.services.worklog.discard_active_timer().await?;
+        Ok(())
+    }
+
+    /// Count completed local drafts that have an issue key and are not yet in Jira.
+    ///
+    /// # Errors
+    /// Returns an error if the local worklog store cannot be read.
+    pub async fn count_unsynced_drafts(&self) -> Result<usize> {
+        let entries = self.services.worklog.find_all().await?;
+        Ok(entries
+            .iter()
+            .filter(|entry| {
+                entry.is_draft() && entry.stopped_at.is_some() && entry.issue_key.is_some()
+            })
+            .count())
+    }
+
+    /// Count completed local sessions that have no issue key and cannot upload.
+    pub async fn count_local_only_sessions(&self) -> Result<usize> {
+        let entries = self.services.worklog.find_all().await?;
+        Ok(entries
+            .iter()
+            .filter(|entry| {
+                entry.is_draft()
+                    && entry.stopped_at.is_some()
+                    && entry
+                        .issue_key
+                        .as_deref()
+                        .is_none_or(|key| key.trim().is_empty())
+            })
+            .count())
     }
 
     /// Get all timers (completed and active) from the worklog library
@@ -184,19 +265,14 @@ impl TimesheetIntegration {
 
     /// Get all Jira issues - combines local cache with fresh issues from Jira,
     /// restricted to the configured project keys (all projects when none set).
-    pub async fn get_all_issues(&self) -> Result<Vec<JiraIssue>> {
-        use std::collections::HashSet;
-
+    /// Return cached issues only (no network) — suitable for tray menu rebuilds.
+    pub async fn get_cached_issues(&self) -> Result<Vec<JiraIssue>> {
         let configured_projects = worklog_config::config::load_with_keychain_lookup()
             .map_or_default(|cfg| cfg.issue_tracker.get_projects());
 
-        // Get all cached issues using new IssueService
         let local_issues = self.services.issue.get_all_issues().await?;
 
-        println!("Found {} issues in local cache", local_issues.len());
-
-        // Convert local issues to our model, filtering out UNASSIGNED placeholder
-        let mut jira_issues: Vec<JiraIssue> = local_issues
+        Ok(local_issues
             .into_iter()
             .filter(|issue| issue.key != "UNASSIGNED")
             .filter(|issue| issue_key_in_projects(&issue.key, &configured_projects))
@@ -205,7 +281,16 @@ impl TimesheetIntegration {
                 summary: issue.summary,
                 from_cache: true,
             })
-            .collect();
+            .collect())
+    }
+
+    pub async fn get_all_issues(&self) -> Result<Vec<JiraIssue>> {
+        use std::collections::HashSet;
+
+        let configured_projects = worklog_config::config::load_with_keychain_lookup()
+            .map_or_default(|cfg| cfg.issue_tracker.get_projects());
+        let mut jira_issues = self.get_cached_issues().await?;
+        println!("Found {} issues in local cache", jira_issues.len());
 
         // Keep track of keys we already have
         let mut seen_keys: HashSet<String> = jira_issues.iter().map(|i| i.key.clone()).collect();
@@ -390,6 +475,11 @@ impl TimesheetIntegration {
 
         let new_started_at = started_at.with_timezone(&Local);
         let new_stopped_at = stopped_at.map(|dt| dt.with_timezone(&Local));
+        if entry.is_active() != new_stopped_at.is_none() {
+            return Err(anyhow::anyhow!(
+                "Active timers must be stopped or started from the timer; completed sessions require an end time"
+            ));
+        }
         let new_duration = match new_stopped_at {
             Some(stopped) => {
                 let seconds = stopped.signed_duration_since(new_started_at).num_seconds();
@@ -525,6 +615,7 @@ fn entry_to_session(mut entry: WorklogEntry) -> WorkSession {
         synced_to_tracker,
         tracker_worklog_id,
         time_codes: vec![],
+        hidden_reason: entry.hidden_reason,
     }
 }
 
@@ -718,6 +809,7 @@ mod tests {
             tags: vec![],
             provider_worklog_id: Some(provider_worklog_id.to_string()),
             hidden_at: None,
+            hidden_reason: None,
             created_at: started,
             updated_at: started,
         }
@@ -949,6 +1041,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_session_rejects_changing_active_state() {
+        let (tracker, calls) = FakeTracker::new();
+        let integration = test_integration(tracker, false);
+        let (started, stopped) = fixed_times();
+
+        // Completed session cannot become end-less through generic update.
+        let mut entry = mirror_entry("unused", "original");
+        entry.provider_worklog_id = None;
+        let completed_id = integration
+            .services
+            .worklog
+            .add_entry(&entry)
+            .await
+            .unwrap();
+        let result = integration
+            .update_session(
+                &completed_id,
+                started.with_timezone(&Utc),
+                None,
+                Some("PROJ-1".to_string()),
+                Some("original".to_string()),
+            )
+            .await;
+        assert!(result.is_err());
+        let stored = integration
+            .services
+            .worklog
+            .find_by_id(&completed_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.stopped_at.is_some());
+
+        // Active timer cannot gain an end time through generic update.
+        integration
+            .start_timer(Some("PROJ-1"), Some("running".to_string()))
+            .await
+            .unwrap();
+        let active = integration.get_active_timer().await.unwrap().unwrap();
+        let result = integration
+            .update_session(
+                &active.id,
+                active.start_date,
+                Some(stopped.with_timezone(&Utc)),
+                active.issue_key.clone(),
+                active.comment.clone(),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(integration.get_active_timer().await.unwrap().is_some());
+
+        let guard = calls.lock().unwrap();
+        assert!(guard.update_worklog.is_empty());
+        assert!(guard.delete_worklog.is_empty());
+        assert_eq!(guard.sync_worklog, 0);
+    }
+
+    #[tokio::test]
     async fn update_tags_changes_local_without_jira() {
         let (tracker, calls) = FakeTracker::failing_update();
         let integration = test_integration(tracker, false);
@@ -1048,6 +1198,7 @@ mod tests {
         let hidden = integration.get_hidden_timers().await.unwrap();
         assert_eq!(hidden.len(), 1);
         assert_eq!(hidden[0].id, id);
+        assert_eq!(hidden[0].hidden_reason.as_deref(), Some("remote_deleted"));
     }
 
     #[tokio::test]
@@ -1067,6 +1218,7 @@ mod tests {
         assert_eq!(hidden.len(), 1);
         assert_eq!(hidden[0].id, id);
         assert_eq!(hidden[0].tracker_worklog_id.as_deref(), Some("jira-1"));
+        assert_eq!(hidden[0].hidden_reason.as_deref(), Some("local"));
 
         integration.unhide_worklog(&id).await.unwrap();
         assert!(integration.get_hidden_timers().await.unwrap().is_empty());
@@ -1124,5 +1276,110 @@ mod tests {
         assert_eq!(guard.get_worklogs_for_issue, 0);
         assert!(guard.update_worklog.is_empty());
         assert!(guard.delete_worklog.is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_active_timer_updates_issue_and_comment_without_jira() {
+        let (tracker, calls) = FakeTracker::new();
+        let integration = test_integration(tracker, false);
+
+        integration
+            .start_timer(Some("PROJ-1"), Some("initial".to_string()))
+            .await
+            .unwrap();
+
+        let updated = integration
+            .update_active_timer(Some("PROJ-2".to_string()), Some("edited".to_string()))
+            .await
+            .unwrap();
+
+        assert_eq!(updated.issue_key.as_deref(), Some("PROJ-2"));
+        assert_eq!(updated.comment.as_deref(), Some("edited"));
+        assert!(updated.in_progress);
+        assert!(updated.end_date.is_none());
+
+        let active = integration.get_active_timer().await.unwrap().unwrap();
+        assert_eq!(active.issue_key.as_deref(), Some("PROJ-2"));
+        assert_eq!(active.comment.as_deref(), Some("edited"));
+        assert!(active.in_progress);
+
+        let guard = calls.lock().unwrap();
+        assert_eq!(guard.sync_worklog, 0);
+        assert!(guard.update_worklog.is_empty());
+        assert!(guard.delete_worklog.is_empty());
+    }
+
+    #[tokio::test]
+    async fn discard_active_timer_removes_active_entry_without_completed_session() {
+        let (tracker, calls) = FakeTracker::new();
+        let integration = test_integration(tracker, false);
+
+        integration
+            .start_timer(Some("PROJ-1"), Some("initial".to_string()))
+            .await
+            .unwrap();
+
+        integration.discard_active_timer().await.unwrap();
+
+        assert!(integration.get_active_timer().await.unwrap().is_none());
+        assert!(integration.get_all_timers().await.unwrap().is_empty());
+
+        let guard = calls.lock().unwrap();
+        assert_eq!(guard.sync_worklog, 0);
+        assert!(guard.update_worklog.is_empty());
+        assert!(guard.delete_worklog.is_empty());
+    }
+
+    #[tokio::test]
+    async fn count_unsynced_drafts_counts_only_completed_drafts_with_issue_key() {
+        let (tracker, _calls) = FakeTracker::new();
+        let integration = test_integration(tracker, false);
+
+        assert_eq!(integration.count_unsynced_drafts().await.unwrap(), 0);
+
+        // Completed draft with an issue key: counts.
+        let mut draft = mirror_entry("unused", "draft with key");
+        draft.provider_worklog_id = None;
+        integration
+            .services
+            .worklog
+            .add_entry(&draft)
+            .await
+            .unwrap();
+        assert_eq!(integration.count_unsynced_drafts().await.unwrap(), 1);
+
+        // Mirror (already in Jira): does not count.
+        integration
+            .services
+            .worklog
+            .add_entry(&mirror_entry("jira-1", "mirror"))
+            .await
+            .unwrap();
+        assert_eq!(integration.count_unsynced_drafts().await.unwrap(), 1);
+
+        // Completed draft without an issue key: does not count.
+        let mut no_issue = mirror_entry("unused", "draft without key");
+        no_issue.provider_worklog_id = None;
+        no_issue.issue_key = None;
+        integration
+            .services
+            .worklog
+            .add_entry(&no_issue)
+            .await
+            .unwrap();
+        assert_eq!(integration.count_unsynced_drafts().await.unwrap(), 1);
+
+        // Active draft with an issue key: does not count.
+        let mut active = mirror_entry("unused", "active draft");
+        active.provider_worklog_id = None;
+        active.stopped_at = None;
+        active.time_spent_seconds = None;
+        integration
+            .services
+            .worklog
+            .add_entry(&active)
+            .await
+            .unwrap();
+        assert_eq!(integration.count_unsynced_drafts().await.unwrap(), 1);
     }
 }
